@@ -49,6 +49,11 @@ EMOJI_FONT = "/usr/share/fonts/google-noto-emoji-fonts/NotoEmoji-Regular.ttf"
 # the emoji are drawn in one colour each, from the black-and-white Noto Emoji
 EMOJI_COLOUR = {"🟢": "#84cc6a", "🟡": "#e3b341", "🔴": "#f47067", "⚪": "#c9d1d9", "✅": "#84cc6a",
                 "❌": "#f47067", "⚠": "#e3b341", "▶": "#7cb7ff", "⏸": "#8693a1", "⏵": "#8693a1"}
+# block elements as the quarters of a cell they fill
+_Q = ("tl", "tr", "bl", "br")
+BLOCKS = {"█": _Q, "▀": ("tl", "tr"), "▄": ("bl", "br"), "▌": ("tl", "bl"), "▐": ("tr", "br"),
+          "▘": ("tl",), "▝": ("tr",), "▖": ("bl",), "▗": ("br",), "▚": ("tl", "br"), "▞": ("tr", "bl"),
+          "▛": ("tl", "tr", "bl"), "▜": ("tl", "tr", "br"), "▙": ("tl", "bl", "br"), "▟": ("tr", "bl", "br")}
 # lines that only the made-up keys cause (a real account has neither)
 NOISE = ("Remote managed settings failed", "organization's settings didn't load", "manual mode on",
          "could not be restored")
@@ -131,25 +136,36 @@ class Painter:
         tw = d.textlength(title, font=self.font)
         d.text(((w - tw) / 2, (bar - self.size) / 2 - s), title, font=self.font, fill="#8693a1")
         y0 = bar + pad
+        X = lambda x: round(pad + x * self.cw)   # whole-pixel cell edges: no seams between cells
+        Y = lambda y: round(y0 + y * self.ch)
+        cells = []
         for y, row in enumerate(rows):
             for x, cell in enumerate(row):
                 ch, fg, bg, bold, italic, rev = cell
                 fgc, bgc = self.colour(fg, FG), self.colour(bg, None)
                 if rev:
                     fgc, bgc = (bgc or BG), fgc
-                px, py = pad + x * self.cw, y0 + y * self.ch
-                if bgc:
-                    d.rectangle([px, py, px + self.cw + 1, py + self.ch], fill=bgc)
-                if not ch or ch == " ":
-                    continue
-                if self.emoji and (ch[0] in EMOJI_COLOUR or (ord(ch[0]) not in self.has and ord(ch[0]) in self.has_emoji)):
-                    d.text((px, py + (self.ch - self.size) / 2 - s), ch[0], font=self.emoji,
-                           fill=EMOJI_COLOUR.get(ch[0], "#c9d1d9"))
-                    continue
-                font = self.bold if bold else self.italic if italic else self.font
-                if ord(ch[0]) not in self.has:
-                    font = self.symbols
-                d.text((px, py + (self.ch - self.size) / 2 - 2 * s), ch, font=font, fill=fgc)
+                if bgc:   # every background first, so no cell paints over its neighbour's glyph
+                    d.rectangle([X(x), Y(y), X(x + 1) - 1, Y(y + 1) - 1], fill=bgc)
+                if ch and ch != " ":
+                    cells.append((x, y, ch, fgc, bold, italic))
+        for x, y, ch, fgc, bold, italic in cells:
+            px, py = pad + x * self.cw, y0 + y * self.ch
+            if self.emoji and (ch[0] in EMOJI_COLOUR or (ord(ch[0]) not in self.has and ord(ch[0]) in self.has_emoji)):
+                d.text((px, py + (self.ch - self.size) / 2 - s), ch[0], font=self.emoji,
+                       fill=EMOJI_COLOUR.get(ch[0], "#c9d1d9"))
+                continue
+            if ch[0] in BLOCKS:   # block elements fill their quarters of the cell, as a terminal draws them
+                xs = (X(x), round(pad + (x + 0.5) * self.cw), X(x + 1))
+                ys = (Y(y), round(y0 + (y + 0.5) * self.ch), Y(y + 1))
+                for q in BLOCKS[ch[0]]:
+                    i, j = (0 if "l" in q else 1), (0 if "t" in q else 1)
+                    d.rectangle([xs[i], ys[j], xs[i + 1] - 1, ys[j + 1] - 1], fill=fgc)
+                continue
+            font = self.bold if bold else self.italic if italic else self.font
+            if ord(ch[0]) not in self.has:
+                font = self.symbols
+            d.text((px, py + (self.ch - self.size) / 2 - 2 * s), ch, font=font, fill=fgc)
         return win
 
     def framed(self, win, margin=48):

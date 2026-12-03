@@ -6,6 +6,13 @@ Everything runs in a temporary HOME with a fake `claude` (tests/fake_claude.py)
 and stub browsers, so nothing touches your real ~/.claude, opens a window or
 uses the network.
 """
+import os
+import sys
+import unittest
+
+if os.name == "nt":   # this suite drives zsh, bash and pseudo-terminals; test_portable covers Windows
+    raise unittest.SkipTest("POSIX-only suite (tests/test_portable.py runs on Windows)")
+
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -29,6 +36,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parent.parent
 CCA = Path(os.environ.get("CCA_UNDER_TEST") or ROOT / "cca")
 FAKE = ROOT / "tests" / "fake_claude.py"
+PY = sys.executable
 TOKEN = "sk-ant-oat01-" + "Ab3_dE-fG7hIjK9lMnOp2qRsTuV4wXyZ0aBcDeF5gHiJkL6mNoPqR8sTuVwX1yZaBcDeFgHiJ_kLmN-oPqRsTuVwXyZAA"
 
 
@@ -147,7 +155,7 @@ class Sandbox:
             "projects": {"/work/p": {"hasTrustDialogAccepted": True, "allowedTools": ["Bash"], "lastCost": 1.5}},
         }))
         fake = self.bin / "claude"
-        fake.write_text("#!/usr/bin/python3\n" + FAKE.read_text())
+        fake.write_text(f"#!{PY}\n" + FAKE.read_text())
         fake.chmod(0o755)
         (self.bin / "cca").symlink_to(CCA)
         chrome = self.bin / "google-chrome"
@@ -165,13 +173,13 @@ class Sandbox:
             "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TERM": "xterm-256color",
             "LANG": "C.UTF-8", "NO_COLOR": "1", "FAKE_LOG": str(self.log), "STUB_LOG": str(self.stub_log),
             "FAKE_TOKEN": TOKEN, "FAKE_VALID_TOKEN": TOKEN, "CCA_CHROME": "google-chrome",
-            "CCA_ZSHRC": str(self.home / ".zshrc"),
+            "CCA_ZSHRC": str(self.home / ".zshrc"), "CCA_NO_KEYCHAIN": "1",
         }
         env.update({k: v for k, v in extra.items() if v is not None})
         return env
 
     def run(self, *args, cwd=None, input=None, **env):
-        return subprocess.run(["/usr/bin/python3", str(CCA), *args], cwd=cwd or self.home,
+        return subprocess.run([PY, str(CCA), *args], cwd=cwd or self.home,
                               env=self.env(**env), input=input, capture_output=True, text=True, timeout=60)
 
     def records(self, kind=None):
@@ -196,6 +204,10 @@ class Sandbox:
 
     def cleanup(self):
         # stop anything a test started (lingering stub browsers, fake sessions)
+        if not os.path.isdir("/proc/self"):
+            subprocess.run(["pkill", "-9", "-f", str(self.root)], capture_output=True)
+            shutil.rmtree(self.root, ignore_errors=True)
+            return
         for p in os.listdir("/proc"):
             if not p.isdigit():
                 continue
@@ -669,7 +681,7 @@ class CliTests(unittest.TestCase):
     def test_running_sessions_are_counted(self):
         sb = self.sb
         sb.add()
-        p = subprocess.Popen(["/usr/bin/python3", str(CCA), "acme"], env=sb.env(FAKE_SESSION_SLEEP="20"),
+        p = subprocess.Popen([PY, str(CCA), "acme"], env=sb.env(FAKE_SESSION_SLEEP="20"),
                              cwd=sb.home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.time() + 10
@@ -761,7 +773,7 @@ class CliTests(unittest.TestCase):
 
     def _token_run(self, steps=(), cols=120, **env):
         sb = self.sb
-        return run_pty(["/usr/bin/python3", str(CCA), "token", "acme"], sb.env(**env), str(sb.home),
+        return run_pty([PY, str(CCA), "token", "acme"], sb.env(**env), str(sb.home),
                        steps=steps, cols=cols)
 
     def test_token_is_read_off_the_screen_checked_and_saved(self):
@@ -806,7 +818,7 @@ class CliTests(unittest.TestCase):
 
     def sb_token_paste(self, typed):
         sb = self.sb
-        return run_pty(["/usr/bin/python3", str(CCA), "token", "acme", "--paste"], sb.env(), str(sb.home),
+        return run_pty([PY, str(CCA), "token", "acme", "--paste"], sb.env(), str(sb.home),
                        steps=[("Paste the token here", typed)])
 
     def test_a_token_that_fails_the_check_is_not_saved(self):
@@ -825,7 +837,7 @@ class CliTests(unittest.TestCase):
 
     def test_add_runs_sign_in_then_token_in_one_go(self):
         sb = self.sb
-        code, out = run_pty(["/usr/bin/python3", str(CCA), "add", "acme", "--email", "ops@acme.test"],
+        code, out = run_pty([PY, str(CCA), "add", "acme", "--email", "ops@acme.test"],
                             sb.env(), str(sb.home), steps=[("Make a 1-year token now?", "y\n")])
         self.assertEqual(code, 0, out)
         self.assertIn("signed in as ops@acme.test", out)
@@ -835,7 +847,7 @@ class CliTests(unittest.TestCase):
 
     def test_add_without_the_token_when_you_say_no(self):
         sb = self.sb
-        code, out = run_pty(["/usr/bin/python3", str(CCA), "add", "acme", "--email", "ops@acme.test"],
+        code, out = run_pty([PY, str(CCA), "add", "acme", "--email", "ops@acme.test"],
                             sb.env(), str(sb.home), steps=[("Make a 1-year token now?", "n\n")])
         self.assertEqual(code, 0, out)
         self.assertFalse((sb.acct("acme") / "token").exists())
@@ -1025,7 +1037,7 @@ claude --three
 
     def pick(self, steps, *args, cwd=None):
         sb = self.sb
-        argv = ["/usr/bin/python3", str(CCA), *args]
+        argv = [PY, str(CCA), *args]
         return run_pty(argv, sb.env(), str(cwd or self.free), steps=steps, timeout=30)
 
     def test_picker_arrow_down_and_enter(self):
@@ -1090,7 +1102,7 @@ claude --three
         c = json.loads(p.read_text())
         c["claudeAiOauth"]["refreshTokenExpiresAt"] = (time.time() - 3600) * 1000
         p.write_text(json.dumps(c))
-        code, out = run_pty(["/usr/bin/python3", str(CCA), "acme", "-c"], sb.env(), str(self.free),
+        code, out = run_pty([PY, str(CCA), "acme", "-c"], sb.env(), str(self.free),
                             steps=[("Sign in to 'acme' now?", "y\n"), ("Make a 1-year token now?", "n\n")],
                             timeout=30)
         self.assertEqual(code, 0, out)
