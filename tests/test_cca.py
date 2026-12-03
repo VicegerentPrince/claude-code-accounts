@@ -1,0 +1,1651 @@
+"""Tests for cca. Run from the project folder:
+
+    python3 -m unittest discover -s tests -v
+
+Everything runs in a temporary HOME with a fake `claude` (tests/fake_claude.py)
+and stub browsers, so nothing touches your real ~/.claude, opens a window or
+uses the network.
+"""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import tempfile
+import termios
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+CCA = Path(os.environ.get("CCA_UNDER_TEST") or ROOT / "cca")
+FAKE = ROOT / "tests" / "fake_claude.py"
+TOKEN = "sk-ant-oat01-" + "Ab3_dE-fG7hIjK9lMnOp2qRsTuV4wXyZ0aBcDeF5gHiJkL6mNoPqR8sTuVwX1yZaBcDeFgHiJ_kLmN-oPqRsTuVwXyZAA"
+
+
+def load_module():
+    loader = importlib.machinery.SourceFileLoader("cca_mod", str(CCA))
+    spec = importlib.util.spec_from_loader("cca_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+cca = load_module()
+
+
+# ------------------------------------------------------------ helpers
+
+def diff_stream(frames, width, color_rows=()):
+    """Draw frames like Claude's UI: only changed cells, CHA jumps."""
+    out, old = [], []
+    for lines in frames:
+        rows = []
+        for line in lines:
+            rows.extend([line[i:i + width] for i in range(0, len(line), width)] or [""])
+        if old:
+            out.append(f"\x1b[{len(old)}A\r")
+        rows = rows + [""] * (len(old) - len(rows))
+        for i, row in enumerate(rows):
+            prev = old[i] if i < len(old) else ""
+            w = max(len(row), len(prev))
+            a, b = prev.ljust(w), row.ljust(w)
+            j = 0
+            while j < w:
+                if a[j] == b[j]:
+                    j += 1
+                    continue
+                k = j
+                while k < w and a[k] != b[k]:
+                    k += 1
+                chunk = b[j:k]
+                if i in color_rows:
+                    chunk = f"\x1b[33m{chunk}\x1b[39m"
+                out.append(f"\x1b[{j + 1}G{chunk}")
+                j = k
+            out.append("\x1b[1B\r" if i + 1 < len(old) else "\r\n")
+        old = rows
+    return "".join(out)
+
+
+def success_frames(token, width):
+    decoy = "".join(ch if i % 3 == 0 else "x" for i, ch in enumerate(token))
+    f1 = ["* waiting", "Browser didn't open? Use the URL below", "https://claude.ai/oauth/authorize?x", "", "",
+          decoy, "", "Paste code here if prompted"]
+    f2 = ["", "Long-lived authentication token created", "", "Your OAuth token (valid for 1 year):", "",
+          token, "", "Store this token securely. You won't be able to see it again."]
+    return [f1, f2]
+
+
+# Stand-in for Chrome. Logs how it was started. With STUB_LINGER it stays up
+# like a browser window; with STUB_TITLE it also acts like real Chrome: a
+# SingletonLock naming its pid, files open in the profile, and a command line
+# that no longer shows --user-data-dir.
+CHROME_STUB = r"""#!/bin/bash
+printf "chrome %s\n" "$*" >> "$STUB_LOG"
+[ -n "${STUB_LINGER-}" ] || exit 0
+udd=
+for a in "$@"; do case "$a" in --user-data-dir=*) udd=${a#--user-data-dir=} ;; esac; done
+if [ -n "${STUB_TITLE-}" ] && [ -n "$udd" ]; then
+  mkdir -p "$udd/Default"
+  ln -sfn "${HOSTNAME:-$(uname -n)}-$$" "$udd/SingletonLock"
+  exec 3>>"$udd/Default/History"
+  exec -a /opt/google/chrome/chrome /usr/bin/python3 -c '
+import os, signal, sys, time
+def bye(*_):
+    open(os.environ["STUB_LOG"], "a").write("chrome got TERM\n")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, bye)
+time.sleep(float(os.environ["STUB_LINGER"]))'
+fi
+trap 'echo "chrome got TERM" >> "$STUB_LOG"; exit 0' TERM
+sleep "$STUB_LINGER" & wait $!
+"""
+
+
+class Sandbox:
+    """A temporary HOME with a default ~/.claude, a fake claude and stub browsers."""
+
+    def __init__(self):
+        self.root = Path(tempfile.mkdtemp(prefix="cca-test-"))
+        self.home = self.root / "home"
+        self.bin = self.root / "bin"
+        self.log = self.root / "fake.log"
+        self.stub_log = self.root / "stub.log"
+        self.default = self.home / ".claude"
+        self.cca_home = self.home / ".claude-accounts"
+        self.bin.mkdir(parents=True)
+        (self.default / "skills" / "s1").mkdir(parents=True)
+        (self.default / "skills" / "s1" / "SKILL.md").write_text("skill")
+        (self.default / "plugins").mkdir()
+        (self.default / "plugins" / "installed_plugins.json").write_text("{}")
+        (self.default / "projects").mkdir()
+        (self.default / "agents").mkdir()
+        (self.default / "agents" / "a.md").write_text("agent")
+        (self.default / "CLAUDE.md").write_text("default rules\n")
+        (self.default / "history.jsonl").write_text("")
+        self.write_default_settings({"model": "opus", "theme": "dark", "attribution": {"commit": ""},
+                                     "statusLine": {"type": "command", "command": "~/.claude/statusline.sh",
+                                                    "padding": 0}})
+        far = (time.time() + 20 * 86400) * 1000
+        (self.default / ".credentials.json").write_text(json.dumps(
+            {"claudeAiOauth": {"accessToken": "default-access-SECRET", "refreshToken": "default-refresh-SECRET",
+                               "refreshTokenExpiresAt": far, "subscriptionType": "team"}}))
+        (self.home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "me@default.test", "organizationName": "Mine"},
+            "userID": "user-123", "hasCompletedOnboarding": True, "migrationVersion": 15, "numStartups": 9,
+            "cachedGrowthBookFeatures": {"x": 1}, "installMethod": "native",
+            "projects": {"/work/p": {"hasTrustDialogAccepted": True, "allowedTools": ["Bash"], "lastCost": 1.5}},
+        }))
+        fake = self.bin / "claude"
+        fake.write_text("#!/usr/bin/python3\n" + FAKE.read_text())
+        fake.chmod(0o755)
+        (self.bin / "cca").symlink_to(CCA)
+        chrome = self.bin / "google-chrome"
+        chrome.write_text(CHROME_STUB)
+        chrome.chmod(0o755)
+        xdg = self.bin / "xdg-open"
+        xdg.write_text('#!/bin/bash\nprintf "xdg-open %s BROWSER=%s\\n" "$*" "${BROWSER-unset}" >> "$STUB_LOG"\n')
+        xdg.chmod(0o755)
+
+    def write_default_settings(self, obj):
+        (self.default / "settings.json").write_text(json.dumps(obj))
+
+    def env(self, **extra):
+        env = {
+            "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TERM": "xterm-256color",
+            "LANG": "C.UTF-8", "NO_COLOR": "1", "FAKE_LOG": str(self.log), "STUB_LOG": str(self.stub_log),
+            "FAKE_TOKEN": TOKEN, "FAKE_VALID_TOKEN": TOKEN, "CCA_CHROME": "google-chrome",
+            "CCA_ZSHRC": str(self.home / ".zshrc"),
+        }
+        env.update({k: v for k, v in extra.items() if v is not None})
+        return env
+
+    def run(self, *args, cwd=None, input=None, **env):
+        return subprocess.run(["/usr/bin/python3", str(CCA), *args], cwd=cwd or self.home,
+                              env=self.env(**env), input=input, capture_output=True, text=True, timeout=60)
+
+    def records(self, kind=None):
+        if not self.log.exists():
+            return []
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [r for r in rows if kind is None or r["kind"] == kind]
+
+    def stub_lines(self):
+        return self.stub_log.read_text().splitlines() if self.stub_log.exists() else []
+
+    def acct(self, name):
+        return self.cca_home / "accounts" / name
+
+    def add(self, name="acme", email="ops@acme.test", login=True, **env):
+        r = self.run("add", name, "--email", email, "--no-login")
+        assert r.returncode == 0, r.stderr
+        if login:
+            r = self.run("login", name, **env)
+            assert r.returncode == 0, r.stderr
+        return r
+
+    def cleanup(self):
+        # stop anything a test started (lingering stub browsers, fake sessions)
+        for p in os.listdir("/proc"):
+            if not p.isdigit():
+                continue
+            try:
+                blob = Path(f"/proc/{p}/cmdline").read_bytes() + Path(f"/proc/{p}/environ").read_bytes()
+            except OSError:
+                continue
+            if str(self.root).encode() in blob:
+                try:
+                    os.kill(int(p), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def run_pty(argv, env, cwd, steps=(), cols=120, rows=40, timeout=60):
+    """Run argv in a pseudo-terminal, answering prompts: steps are
+    (text to wait for, text to type)."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            os.chdir(cwd)
+            os.execve(argv[0], argv, env)
+        finally:
+            os._exit(127)
+    out, pos, pending = b"", 0, list(steps)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.1)
+        if fd in ready:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            out += data
+        if pending:
+            want = pending[0][0].encode()
+            at = out.find(want, pos)
+            if at >= 0:
+                time.sleep(0.15)
+                os.write(fd, pending[0][1].encode())
+                pos = at + len(want)
+                pending.pop(0)
+    else:
+        os.kill(pid, signal.SIGKILL)
+    _, status = os.waitpid(pid, 0)
+    os.close(fd)
+    return os.waitstatus_to_exitcode(status), out.decode(errors="replace")
+
+
+# ------------------------------------------------------------ unit tests
+
+class ScreenTests(unittest.TestCase):
+    def test_reads_token_drawn_over_a_line_sharing_cells(self):
+        width = 140
+        s = cca.Screen(width, 30)
+        s.feed(diff_stream(success_frames(TOKEN, width), width, color_rows={5}))
+        self.assertEqual(cca.extract_token(s), (TOKEN, "1 year"))
+
+    def test_plain_text_reading_would_lose_characters(self):
+        # proves the screen model matters: the raw stream lacks the skipped cells
+        raw = diff_stream(success_frames(TOKEN, 140), 140)
+        plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
+        self.assertNotIn(TOKEN, plain)
+        self.assertNotIn("Your OAuth token", plain)  # even the heading is split up
+
+    def test_reads_token_wrapped_on_a_narrow_terminal(self):
+        width = 50
+        s = cca.Screen(width, 30)
+        s.feed(diff_stream(success_frames(TOKEN, width), width, color_rows={5, 6, 7}))
+        self.assertEqual(cca.extract_token(s)[0], TOKEN)
+
+    def test_reads_token_after_scrolling(self):
+        s = cca.Screen(140, 8)  # shorter than the frames: lines scroll off the top
+        s.feed("noise\r\n" * 20 + "Your OAuth token (valid for 1 year):\r\n\r\n" + TOKEN
+               + "\r\n\r\nStore this token securely.\r\n")
+        self.assertEqual(cca.extract_token(s)[0], TOKEN)
+
+    def test_no_token_without_the_end_line(self):
+        s = cca.Screen(140, 20)
+        s.feed("Your OAuth token (valid for 1 year):\r\n\r\n" + TOKEN + "\r\nsomething else\r\n")
+        self.assertIsNone(cca.extract_token(s)[0])
+
+    def test_no_heading_no_token(self):
+        s = cca.Screen(140, 20)
+        s.feed("Here it is:\r\n" + TOKEN + "\r\nStore this token securely.\r\n")
+        self.assertEqual(cca.extract_token(s), (None, None))
+
+    def test_cursor_save_restore_and_erase(self):
+        s = cca.Screen(40, 5)
+        s.feed("hello world\x1b7\r\nsecond\x1b8!\x1b[2;1H\x1b[2KX")
+        self.assertEqual(s.lines()[:2], ["hello world!", "X"])
+
+    def test_alternate_screen_contents_are_kept(self):
+        s = cca.Screen(140, 10)
+        s.feed("\x1b[?1049hYour OAuth token (valid for 30 days):\r\n" + TOKEN
+               + "\r\nStore this token\r\n\x1b[?1049lmain screen")
+        self.assertEqual(cca.extract_token(s), (TOKEN, "30 days"))
+
+
+class PureTests(unittest.TestCase):
+    def test_merge_roundtrip(self):
+        base = {"a": 1, "b": {"c": 2, "d": [1]}, "e": "x"}
+        cur = {"a": 1, "b": {"c": 3, "d": [1, 2], "n": True}, "f": 5}
+        patch = cca.merge_diff(base, cur)
+        self.assertEqual(cca.merge_apply(base, patch), cur)
+        self.assertEqual(cca.merge_diff(cur, cur), {})
+
+    def test_parse_validity(self):
+        y = 365 * 86400
+        self.assertEqual(cca.parse_validity("1 year"), y)
+        self.assertEqual(cca.parse_validity("365 days"), y)
+        self.assertEqual(cca.parse_validity("30d"), 30 * 86400)
+        self.assertEqual(cca.parse_validity("weird"), y)
+        self.assertEqual(cca.parse_validity(None), y)
+
+    def test_route_for_longest_and_boundaries(self):
+        routes = [{"path": "/w/acme", "account": "acme"}, {"path": "/w/acme/inner", "account": "default"},
+                  {"path": "/w", "account": "other"}]
+        with tempfile.TemporaryDirectory() as t:
+            real = os.path.realpath(t)
+            routes = [{"path": real + r["path"], "account": r["account"]} for r in routes]
+            for sub in ("w/acme/x", "w/acme/inner/y", "w/acmex", "elsewhere"):
+                os.makedirs(os.path.join(real, sub), exist_ok=True)
+
+            def acct(p):
+                r = cca.route_for(os.path.join(real, p), routes)
+                return r["account"] if r else None
+
+            self.assertEqual(acct("w/acme/x"), "acme")
+            self.assertEqual(acct("w/acme"), "acme")
+            self.assertEqual(acct("w/acme/inner/y"), "default")
+            self.assertEqual(acct("w/acmex"), "other")  # not inside /w/acme
+            self.assertIsNone(acct("elsewhere"))
+
+
+# ------------------------------------------------------- whole-tool tests
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.sb = Sandbox()
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def test_add_builds_an_isolated_account_that_shares_your_setup(self):
+        sb = self.sb
+        r = sb.run("add", "acme", "--email", "ops@acme.test", "--no-login")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        a = sb.acct("acme")
+        cfg = a / "claude"
+        self.assertEqual(stat.S_IMODE(sb.cca_home.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(a.stat().st_mode), 0o700)
+        for name in ("CLAUDE.md", "skills", "plugins", "agents", "projects", "history.jsonl"):
+            self.assertTrue((cfg / name).is_symlink(), name)
+            self.assertEqual(os.readlink(cfg / name), str(sb.default / name))
+        for name in ("file-history", "paste-cache", "plans", "tasks", "session-env"):
+            self.assertTrue((sb.default / name).is_dir(), f"{name} made in ~/.claude")
+            self.assertTrue((cfg / name).is_symlink(), name)
+        self.assertFalse((cfg / ".credentials.json").exists())
+        settings = json.loads((cfg / "settings.json").read_text())
+        self.assertFalse((cfg / "settings.json").is_symlink())
+        self.assertEqual(settings["model"], "opus")
+        self.assertEqual(settings["attribution"], {"commit": ""})
+        self.assertEqual(settings["statusLine"]["command"], str(sb.cca_home / "bin" / "statusline"))
+        self.assertEqual((a / "statusline.cmd").read_text(), "~/.claude/statusline.sh")
+        seeded = json.loads((cfg / ".claude.json").read_text())
+        self.assertTrue(seeded["hasCompletedOnboarding"])
+        self.assertEqual(seeded["migrationVersion"], 15)
+        self.assertEqual(seeded["projects"], {"/work/p": {"hasTrustDialogAccepted": True, "allowedTools": ["Bash"]}})
+        for k in ("oauthAccount", "userID", "numStartups", "cachedGrowthBookFeatures"):
+            self.assertNotIn(k, seeded)
+        prefs = json.loads((a / "browser" / "Default" / "Preferences").read_text())
+        self.assertEqual(prefs["session"]["restore_on_startup"], 1)
+        self.assertTrue(os.access(sb.cca_home / "bin" / "browser", os.X_OK))
+
+    def test_rejects_bad_and_reserved_names(self):
+        for bad in ("Acme", "a b", "default", "ls", "-x"):
+            r = self.sb.run("add", bad, "--no-login")
+            self.assertNotEqual(r.returncode, 0, bad)
+
+    def test_refuses_to_start_without_a_sign_in(self):
+        self.sb.add(login=False)
+        r = self.sb.run("acme")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cca login acme", r.stderr)
+        self.assertEqual(self.sb.records("session"), [])
+
+    def test_login_opens_the_accounts_own_browser_profile(self):
+        sb = self.sb
+        r = sb.add()
+        self.assertIn("signed in as ops@acme.test", r.stderr)
+        login = sb.records("login")[0]
+        self.assertEqual(login["env"]["CLAUDE_CONFIG_DIR"], str(sb.acct("acme") / "claude"))
+        self.assertIn("--email", login["args"])
+        chrome = [l for l in sb.stub_lines() if l.startswith("chrome")]
+        self.assertEqual(len(chrome), 1, sb.stub_lines())
+        self.assertIn(f"--user-data-dir={sb.acct('acme') / 'browser'}", chrome[0])
+        self.assertIn("https://claude.com/cai/oauth/authorize", chrome[0])
+        meta = json.loads((sb.acct("acme") / "account.json").read_text())
+        self.assertEqual(meta["email"], "ops@acme.test")
+        self.assertEqual(meta["org"], "Fake Org")
+        # the default account's sign-in is untouched
+        d = json.loads((sb.default / ".credentials.json").read_text())
+        self.assertEqual(d["claudeAiOauth"]["refreshToken"], "default-refresh-SECRET")
+
+    def test_session_gets_only_its_own_account(self):
+        sb = self.sb
+        sb.add()
+        r = sb.run("acme", "-c", "--model", "x", ANTHROPIC_API_KEY="sk-leak", CLAUDECODE="1",
+                   CLAUDE_CODE_SESSION_ID="parent", KEEP_ME="yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = sb.records("session")[-1]
+        self.assertEqual(s["args"], ["-c", "--model", "x"])
+        self.assertEqual(s["env"]["CLAUDE_CONFIG_DIR"], str(sb.acct("acme") / "claude"))
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "acme")
+        self.assertEqual(s["env"]["BROWSER"], str(sb.cca_home / "bin" / "browser"))
+        self.assertIsNone(s["env"]["CLAUDE_CODE_OAUTH_TOKEN"])
+        self.assertIsNone(s["env"]["ANTHROPIC_API_KEY"])
+        self.assertIsNone(s["env"]["CLAUDECODE"])
+        self.assertIsNone(s["env"]["CLAUDE_CODE_SESSION_ID"])
+        self.assertEqual(s["env"]["KEEP_ME"], "yes")
+        self.assertIn("acme", r.stderr)
+        self.assertIn("ops@acme.test", r.stderr)
+
+    def _save_token(self, expires_in_days=365):
+        a = self.sb.acct("acme")
+        (a / "token").write_text(TOKEN + "\n")
+        (a / "token").chmod(0o600)
+        meta = json.loads((a / "account.json").read_text())
+        meta["token"] = {"created": time.time(), "expires": time.time() + expires_in_days * 86400,
+                         "verified": True, "valid_for": "1 year"}
+        (a / "account.json").write_text(json.dumps(meta))
+
+    def _end_signin(self):
+        p = self.sb.acct("acme") / "claude" / ".credentials.json"
+        c = json.loads(p.read_text())
+        c["claudeAiOauth"]["refreshTokenExpiresAt"] = (time.time() - 3600) * 1000
+        p.write_text(json.dumps(c))
+
+    def test_falls_back_to_the_1_year_token_when_the_sign_in_ends(self):
+        sb = self.sb
+        sb.add()
+        self._save_token()
+        self._end_signin()
+        r = sb.run("acme")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = sb.records("session")[-1]
+        self.assertEqual(s["env"]["CLAUDE_CODE_OAUTH_TOKEN"], TOKEN)
+        self.assertIn("1-year token", r.stderr)
+        self.assertIn("cca login acme", r.stderr)
+        self.assertNotIn(TOKEN, r.stderr + r.stdout)
+
+    def test_sign_in_wins_while_it_lasts_and_token_can_be_forced(self):
+        sb = self.sb
+        sb.add()
+        self._save_token()
+        sb.run("acme")
+        self.assertIsNone(sb.records("session")[-1]["env"]["CLAUDE_CODE_OAUTH_TOKEN"])
+        r = sb.run("acme", "--token", "-c")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = sb.records("session")[-1]
+        self.assertEqual(s["env"]["CLAUDE_CODE_OAUTH_TOKEN"], TOKEN)
+        self.assertEqual(s["args"], ["-c"])
+        self.assertIn("You chose the token", r.stderr)
+
+    def test_ended_token_and_sign_in_refuse_clearly(self):
+        sb = self.sb
+        sb.add()
+        self._save_token(expires_in_days=-1)
+        self._end_signin()
+        r = sb.run("acme")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("sign-in ended", r.stderr)
+
+    def test_warns_a_week_before_the_sign_in_ends(self):
+        self.sb.add(FAKE_LOGIN_DAYS="3")
+        r = self.sb.run("acme")
+        self.assertIn("sign-in ends in 3 days", r.stderr)
+
+    def test_wrong_email_is_not_kept(self):
+        sb = self.sb
+        sb.run("add", "acme", "--email", "ops@acme.test", "--no-login")
+        r = sb.run("login", "acme", FAKE_LOGIN_EMAIL="someone.else@other.test")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not ops@acme.test", r.stderr)
+        creds = sb.acct("acme") / "claude" / ".credentials.json"
+        self.assertFalse(creds.exists() and "claudeAiOauth" in json.loads(creds.read_text()))
+
+    def test_signing_in_as_your_default_account_is_flagged(self):
+        sb = self.sb
+        sb.run("add", "acme", "--no-login")
+        r = sb.run("login", "acme", FAKE_LOGIN_EMAIL="me@default.test")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("your default account", r.stderr)
+
+    def test_settings_follow_yours_and_keep_the_accounts_own_changes(self):
+        sb = self.sb
+        sb.add()
+        acc = sb.acct("acme") / "claude" / "settings.json"
+        s = json.loads(acc.read_text())
+        s["model"] = "sonnet"  # a session ran /model in this account
+        acc.write_text(json.dumps(s))
+        sb.write_default_settings({"model": "opus", "theme": "light", "attribution": {"commit": ""},
+                                   "newKey": 1, "statusLine": {"type": "command",
+                                                               "command": "~/.claude/statusline.sh"}})
+        r = sb.run("acme")
+        self.assertIn("keeps its own settings for: model", r.stderr)
+        s = json.loads(acc.read_text())
+        self.assertEqual((s["model"], s["theme"], s["newKey"]), ("sonnet", "light", 1))
+        r = sb.run("doctor")
+        self.assertIn("keeps its own settings for model", r.stderr)
+        r = sb.run("reset-settings", "acme")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(acc.read_text())["model"], "opus")
+
+    def test_untouched_account_settings_are_left_alone_between_launches(self):
+        sb = self.sb
+        sb.add()
+        acc = sb.acct("acme") / "claude" / "settings.json"
+        before = acc.stat().st_mtime_ns
+        time.sleep(0.01)
+        sb.run("acme")
+        self.assertEqual(acc.stat().st_mtime_ns, before)
+
+    def test_a_symlinked_settings_file_is_replaced_so_yours_stays_safe(self):
+        sb = self.sb
+        sb.add()
+        acc = sb.acct("acme") / "claude" / "settings.json"
+        acc.unlink()
+        acc.symlink_to(sb.default / "settings.json")
+        mine = (sb.default / "settings.json").read_text()
+        sb.run("acme")
+        self.assertFalse(acc.is_symlink())
+        self.assertEqual(json.loads(acc.read_text())["model"], "opus")
+        self.assertEqual((sb.default / "settings.json").read_text(), mine)
+
+    def test_shares_new_folders_and_reports_conflicts(self):
+        sb = self.sb
+        sb.add()
+        cfg = sb.acct("acme") / "claude"
+        (cfg / "commands").mkdir()
+        (cfg / "commands" / "c.md").write_text("cmd")
+        (cfg / "agents").unlink()
+        (cfg / "agents").mkdir()
+        (cfg / "agents" / "mine.md").write_text("x")
+        r = sb.run("acme")
+        self.assertTrue((cfg / "commands").is_symlink())
+        self.assertEqual((sb.default / "commands" / "c.md").read_text(), "cmd")
+        self.assertIn("has its own", r.stderr)
+        self.assertFalse((cfg / "agents").is_symlink())
+
+    def test_folder_mapping_drives_plain_claude(self):
+        sb = self.sb
+        sb.add()
+        proj = sb.root / "work" / "acme-site"
+        inner = proj / "vendor"
+        inner.mkdir(parents=True)
+        self.assertEqual(sb.run("map", "acme", str(proj)).returncode, 0)
+        r = sb.run("run", "--auto", "--", "-c", cwd=inner)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = sb.records("session")[-1]
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "acme")
+        self.assertEqual(s["args"], ["-c"])
+        # outside any mapping: exactly like plain claude, env untouched
+        r = sb.run("run", "--auto", "--", "-x", cwd=sb.root, ANTHROPIC_API_KEY="kept")
+        s = sb.records("session")[-1]
+        self.assertIsNone(s["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(s["env"]["ANTHROPIC_API_KEY"], "kept")
+        self.assertEqual(r.stderr, "")
+        # an explicit CLAUDE_CONFIG_DIR always wins
+        sb.run("run", "--auto", cwd=inner, CLAUDE_CONFIG_DIR="/somewhere")
+        self.assertEqual(sb.records("session")[-1]["env"]["CLAUDE_CONFIG_DIR"], "/somewhere")
+        # a deeper mapping to default carves out a sub-folder
+        sb.run("map", "default", str(inner))
+        sb.run("run", "--auto", cwd=inner)
+        self.assertIsNone(sb.records("session")[-1]["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(sb.run("which", str(inner)).stdout.strip(), "default")
+        self.assertEqual(sb.run("which", str(proj)).stdout.strip(), "acme")
+        self.assertEqual(sb.run("unmap", str(inner)).returncode, 0)
+        self.assertEqual(sb.run("which", str(inner)).stdout.strip(), "acme")
+
+    def test_mapping_to_a_removed_account_fails_closed(self):
+        sb = self.sb
+        sb.add()
+        proj = sb.root / "p"
+        proj.mkdir()
+        sb.run("map", "acme", str(proj))
+        shutil.rmtree(sb.acct("acme"))
+        r = sb.run("run", "--auto", cwd=proj)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no longer exists", r.stderr)
+        self.assertEqual(sb.records("session"), [])
+
+    def test_zsh_function_routes_plain_claude(self):
+        if not shutil.which("zsh"):
+            self.skipTest("zsh not installed")
+        sb = self.sb
+        sb.add()
+        proj = sb.root / "proj"
+        proj.mkdir()
+        sb.run("map", "acme", str(proj))
+        self.assertEqual(sb.run("setup-shell").returncode, 0)
+        snippet = sb.cca_home / "shell" / "cca.zsh"
+        script = f"source {snippet}; cd {proj} && claude --hello; CLAUDE_CONFIG_DIR=/x claude --again"
+        r = subprocess.run(["zsh", "-f", "-c", script], env=sb.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first, second = sb.records("session")[-2:]
+        self.assertEqual((first["args"], first["env"]["CCA_ACCOUNT"]), (["--hello"], "acme"))
+        self.assertEqual((second["args"], second["env"]["CLAUDE_CONFIG_DIR"]), (["--again"], "/x"))
+
+    def test_setup_shell_edits_zshrc_once_and_can_undo(self):
+        sb = self.sb
+        rc = sb.home / ".zshrc"
+        rc.write_text("export A=1\n# must stay last\nsource highlighting.zsh\n")
+        self.assertEqual(sb.run("setup-shell").returncode, 0)
+        lines = rc.read_text().splitlines()
+        at = next(i for i, l in enumerate(lines) if "cca: pick" in l)
+        self.assertLess(at, lines.index("# must stay last"))
+        self.assertTrue((sb.home / ".zshrc.before-cca").exists())
+        sb.run("setup-shell")
+        self.assertEqual(rc.read_text().count("cca: pick"), 1)
+        sb.run("setup-shell", "--remove")
+        self.assertNotIn("cca: pick", rc.read_text())
+
+    def test_browser_helper_routes_only_claude_pages(self):
+        sb = self.sb
+        sb.add(login=False)
+        helper = str(sb.cca_home / "bin" / "browser")
+        env = sb.env(CCA_ACCOUNT_DIR=str(sb.acct("acme")), BROWSER=helper)
+        subprocess.run([helper, "https://claude.ai/settings/usage"], env=env, timeout=30)
+        subprocess.run([helper, "https://Platform.Claude.com/oauth/authorize?x=1"], env=env, timeout=30)
+        subprocess.run([helper, "http://localhost:3000/"], env=env, timeout=30)
+        subprocess.run([helper, "https://evil.example/?u=https://claude.ai"], env=env, timeout=30)
+        time.sleep(0.3)  # setsid -f returns before the stub logs
+        lines = sb.stub_lines()
+        chrome = [l for l in lines if l.startswith("chrome")]
+        xdg = [l for l in lines if l.startswith("xdg-open")]
+        self.assertEqual(len(chrome), 2, lines)
+        self.assertTrue(all(f"--user-data-dir={sb.acct('acme') / 'browser'}" in l for l in chrome))
+        self.assertEqual(len(xdg), 2, lines)
+        self.assertTrue(all(l.endswith("BROWSER=unset") for l in xdg), xdg)
+
+    def test_statusline_wrapper_labels_and_keeps_usage_separate(self):
+        sb = self.sb
+        sb.add(login=False)
+        a = sb.acct("acme")
+        (a / "statusline.cmd").write_text('cat > "$XDG_CACHE_HOME/got.json"; printf "line1\\nline2"')
+        r = subprocess.run([str(sb.cca_home / "bin" / "statusline")], input='{"session_id":"s"}',
+                           env=sb.env(CCA_ACCOUNT="acme", CCA_ACCOUNT_DIR=str(a)),
+                           capture_output=True, text=True, timeout=30)
+        self.assertIn("◆ acme", r.stdout)
+        self.assertTrue(r.stdout.rstrip("\n").endswith("line1\nline2"), r.stdout)
+        self.assertEqual((a / "cache" / "got.json").read_text(), '{"session_id":"s"}')
+
+    def test_ls_shows_accounts_without_secrets(self):
+        sb = self.sb
+        sb.add()
+        self._save_token()
+        r = sb.run("ls")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        self.assertIn("ops@acme.test", out)
+        self.assertIn("me@default.test", out)
+        for secret in (TOKEN, "SECRET"):
+            self.assertNotIn(secret, out + r.stderr)
+
+    def test_running_sessions_are_counted(self):
+        sb = self.sb
+        sb.add()
+        p = subprocess.Popen(["/usr/bin/python3", str(CCA), "acme"], env=sb.env(FAKE_SESSION_SLEEP="20"),
+                             cwd=sb.home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and not sb.records("session"):
+                time.sleep(0.1)
+            out = sb.run("ls").stdout
+            row = next(l for l in out.splitlines() if " acme " in f" {l} ")
+            self.assertIn(" 1 ", f" {row} ")
+            r = sb.run("rm", "acme", "--yes")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("running", r.stderr)
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_rm_deletes_the_account_and_its_mappings(self):
+        sb = self.sb
+        sb.add()
+        proj = sb.root / "p"
+        proj.mkdir()
+        sb.run("map", "acme", str(proj))
+        r = sb.run("rm", "acme", "--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(sb.acct("acme").exists())
+        self.assertEqual(sb.run("which", str(proj)).stdout.strip(), "default")
+        self.assertTrue((sb.default / "CLAUDE.md").exists())
+
+    def test_doctor_flags_problems(self):
+        sb = self.sb
+        sb.add()
+        sb.write_default_settings({"apiKeyHelper": "/bin/echo"})
+        r = sb.run("doctor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("apiKeyHelper", r.stderr)
+        self.assertIn("no 1-year token", r.stderr)
+
+    def test_login_closes_the_browser_it_opened(self):
+        sb = self.sb
+        sb.run("add", "acme", "--email", "ops@acme.test", "--no-login")
+        r = sb.run("login", "acme", STUB_LINGER="30", FAKE_LOGIN_DELAY="0.5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("chrome got TERM", sb.stub_lines())
+        self.assertIn("Closed acme's browser window", r.stderr)
+
+    def test_login_closes_a_chrome_that_hides_its_command_line(self):
+        sb = self.sb
+        sb.run("add", "acme", "--email", "ops@acme.test", "--no-login")
+        r = sb.run("login", "acme", STUB_LINGER="30", STUB_TITLE="1", FAKE_LOGIN_DELAY="0.5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("chrome got TERM", sb.stub_lines())
+        self.assertIn("Closed acme's browser window", r.stderr)
+
+    def test_a_browser_you_already_had_open_is_left_open(self):
+        sb = self.sb
+        sb.run("add", "acme", "--email", "ops@acme.test", "--no-login")
+        env = sb.env(STUB_LINGER="30", STUB_TITLE="1")
+        mine = subprocess.Popen([str(sb.bin / "google-chrome"), f"--user-data-dir={sb.acct('acme') / 'browser'}"],
+                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        self.addCleanup(lambda: (mine.kill(), mine.wait()))
+        deadline = time.time() + 10
+        while time.time() < deadline and not (sb.acct("acme") / "browser" / "SingletonLock").is_symlink():
+            time.sleep(0.05)
+        time.sleep(0.3)
+        r = sb.run("login", "acme", STUB_LINGER="30", STUB_TITLE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("chrome got TERM", sb.stub_lines())
+        self.assertNotIn("Closed acme's browser window", r.stderr)
+
+    def test_a_stale_browser_lock_is_ignored(self):
+        sb = self.sb
+        sb.run("add", "acme", "--email", "ops@acme.test", "--no-login")
+        # a crashed browser's lock, whose pid now belongs to some other process
+        other = subprocess.Popen(["sleep", "30"])
+        try:
+            lock = sb.acct("acme") / "browser" / "SingletonLock"
+            lock.symlink_to(f"somehost-{other.pid}")
+            r = sb.run("login", "acme")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = sb.run("rm", "acme", "--yes")  # closes the account's browser unconditionally
+            self.assertEqual(r.returncode, 0, r.stderr)
+            time.sleep(0.2)
+            self.assertIsNone(other.poll(), "cca killed a process that wasn't the browser")
+        finally:
+            other.kill()
+            other.wait()
+
+    # --- the 1-year token, through a real pseudo-terminal
+
+    def _token_run(self, steps=(), cols=120, **env):
+        sb = self.sb
+        return run_pty(["/usr/bin/python3", str(CCA), "token", "acme"], sb.env(**env), str(sb.home),
+                       steps=steps, cols=cols)
+
+    def test_token_is_read_off_the_screen_checked_and_saved(self):
+        sb = self.sb
+        sb.add()
+        code, out = self._token_run()
+        self.assertEqual(code, 0, out)
+        tok = sb.acct("acme") / "token"
+        self.assertEqual(tok.read_text().strip(), TOKEN)
+        self.assertEqual(stat.S_IMODE(tok.stat().st_mode), 0o600)
+        meta = json.loads((sb.acct("acme") / "account.json").read_text())
+        self.assertTrue(meta["token"]["verified"])
+        self.assertAlmostEqual(meta["token"]["expires"] - meta["token"]["created"], 365 * 86400, delta=5)
+        check = sb.records("print")[-1]
+        self.assertIn("cca-check-", check["env"]["CLAUDE_CONFIG_DIR"] or "")
+        self.assertIsNone(check["env"]["BROWSER"])
+        self.assertIn("--no-session-persistence", check["args"])
+        st = sb.records("setup-token")[-1]
+        self.assertEqual(st["env"]["CLAUDE_CONFIG_DIR"], str(sb.acct("acme") / "claude"))
+        self.assertTrue(any("--user-data-dir=" in l for l in sb.stub_lines()))
+
+    def test_token_on_a_narrow_terminal(self):
+        self.sb.add()
+        code, out = self._token_run(cols=60)
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.sb.acct("acme") / "token").read_text().strip(), TOKEN)
+
+    def test_token_paste_when_the_screen_cant_be_read(self):
+        self.sb.add()
+        code, out = self._token_run(steps=[("Paste the token here", TOKEN + "\n")], FAKE_SETUP_MODE="garbled")
+        self.assertEqual(code, 0, out)
+        self.assertIn("couldn't read the token", out)
+        self.assertEqual((self.sb.acct("acme") / "token").read_text().strip(), TOKEN)
+
+    def test_pasting_something_that_isnt_a_token(self):
+        self.sb.add()
+        code, out = self.sb_token_paste("not a token!\n")
+        self.assertEqual(code, 1, out)
+        self.assertIn("doesn't look like a token", out)
+        self.assertFalse((self.sb.acct("acme") / "token").exists())
+        self.assertEqual(self.sb.records("print"), [])  # never sent anywhere
+
+    def sb_token_paste(self, typed):
+        sb = self.sb
+        return run_pty(["/usr/bin/python3", str(CCA), "token", "acme", "--paste"], sb.env(), str(sb.home),
+                       steps=[("Paste the token here", typed)])
+
+    def test_a_token_that_fails_the_check_is_not_saved(self):
+        self.sb.add()
+        code, out = self._token_run(steps=[("Save it anyway?", "n\n")], FAKE_VALID_TOKEN="something-else")
+        self.assertEqual(code, 1, out)
+        self.assertIn("didn't work", out)
+        self.assertFalse((self.sb.acct("acme") / "token").exists())
+
+    def test_organisation_policy_refusal(self):
+        self.sb.add()
+        code, out = self._token_run(FAKE_SETUP_MODE="refuse")
+        self.assertEqual(code, 1, out)
+        self.assertIn("doesn't allow 1-year tokens", out)
+        self.assertFalse((self.sb.acct("acme") / "token").exists())
+
+    def test_add_runs_sign_in_then_token_in_one_go(self):
+        sb = self.sb
+        code, out = run_pty(["/usr/bin/python3", str(CCA), "add", "acme", "--email", "ops@acme.test"],
+                            sb.env(), str(sb.home), steps=[("Make a 1-year token now?", "y\n")])
+        self.assertEqual(code, 0, out)
+        self.assertIn("signed in as ops@acme.test", out)
+        self.assertEqual((sb.acct("acme") / "token").read_text().strip(), TOKEN)
+        self.assertIn("Ready.", out)
+        self.assertIn("claude.ai/settings/claude-code", out)
+
+    def test_add_without_the_token_when_you_say_no(self):
+        sb = self.sb
+        code, out = run_pty(["/usr/bin/python3", str(CCA), "add", "acme", "--email", "ops@acme.test"],
+                            sb.env(), str(sb.home), steps=[("Make a 1-year token now?", "n\n")])
+        self.assertEqual(code, 0, out)
+        self.assertFalse((sb.acct("acme") / "token").exists())
+        self.assertEqual(sb.records("setup-token"), [])
+
+
+class SwitchTests(unittest.TestCase):
+    """Choosing the account: @name, this terminal, the folder, the picker."""
+
+    def setUp(self):
+        self.sb = Sandbox()
+        self.sb.add("acme", "ops@acme.test")
+        self.sb.add("globex", "dev@globex.test")
+        self.mapped = self.sb.root / "acme-site"
+        self.free = self.sb.root / "free"
+        self.mapped.mkdir()
+        self.free.mkdir()
+        self.sb.run("map", "acme", str(self.mapped))
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def plain(self, *args, cwd=None, **env):
+        """What plain `claude` does through the shell function."""
+        before = len(self.sb.records("session"))
+        r = self.sb.run("run", "--auto", "--", *args, cwd=cwd or self.free, **env)
+        sessions = self.sb.records("session")
+        return r, (sessions[-1] if len(sessions) > before else None)
+
+    def test_the_folder_decides_by_default(self):
+        r, s = self.plain(cwd=self.mapped)
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "acme")
+        self.assertIn("folder", r.stderr)
+        r, s = self.plain()
+        self.assertIsNone(s["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(r.stderr, "")
+
+    def test_at_name_wins_for_one_session(self):
+        r, s = self.plain("@globex", "-c", cwd=self.mapped)
+        self.assertEqual((s["env"]["CCA_ACCOUNT"], s["args"]), ("globex", ["-c"]))
+        r, s = self.plain("@default", cwd=self.mapped)
+        self.assertIsNone(s["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(s["args"], [])
+
+    def test_at_default_from_inside_an_account_session(self):
+        r, s = self.plain("@default", "--model", "x", cwd=self.mapped,
+                          CLAUDE_CONFIG_DIR=str(self.sb.acct("acme") / "claude"), CCA_ACCOUNT="acme",
+                          CLAUDE_CODE_OAUTH_TOKEN="acme-token", CLAUDECODE="1")
+        self.assertIsNone(s["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertIsNone(s["env"]["CCA_ACCOUNT"])
+        self.assertIsNone(s["env"]["CLAUDE_CODE_OAUTH_TOKEN"])
+
+    def test_a_mistyped_at_name_is_refused_with_the_way_out(self):
+        r, s = self.plain("@acmee")
+        self.assertEqual(r.returncode, 1)
+        self.assertIsNone(s)
+        self.assertIn("command claude @acmee", r.stderr)
+        self.assertIn("@acme", r.stderr)
+
+    def test_prompts_that_start_with_at_pass_through(self):
+        (self.free / "notes.md").write_text("x")
+        r, s = self.plain("@notes.md")
+        self.assertEqual(s["args"], ["@notes.md"])
+        self.assertIsNone(s["env"]["CLAUDE_CONFIG_DIR"])
+        r, s = self.plain("@src/x.ts fix this")
+        self.assertEqual(s["args"], ["@src/x.ts fix this"])
+
+    def test_this_terminals_choice(self):
+        r, s = self.plain(cwd=self.mapped, CCA_USE="globex")
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "globex")
+        self.assertIn("not 'acme'", r.stderr)  # says it overrides the folder
+        self.assertIsNone(s["env"]["CCA_USE"])  # never passed on
+        r, s = self.plain(CCA_USE="acme")
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "acme")
+        r, s = self.plain(cwd=self.mapped, CCA_USE="default")
+        self.assertIsNone(s["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertIsNone(s["env"]["CCA_USE"])
+        r, s = self.plain(cwd=self.mapped, CCA_USE="")
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "acme")
+        r, s = self.plain("@acme", CCA_USE="globex")
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "acme")
+
+    def test_a_removed_account_as_this_terminals_choice_fails_closed(self):
+        r, s = self.plain(cwd=self.mapped, CCA_USE="gone")
+        self.assertEqual(r.returncode, 1)
+        self.assertIsNone(s)
+        self.assertIn("'gone', which no longer exists", r.stderr)
+        self.assertIn("cca use --off", r.stderr)
+        self.assertFalse((self.sb.cca_home / "accounts" / "gone").exists())
+
+    def test_inside_a_claude_session_it_stays_put(self):
+        r, s = self.plain("--print-ish", "hi", cwd=self.mapped, CLAUDECODE="1", CCA_USE="globex", CCA_SHELL="77")
+        self.assertIsNone(s["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertIsNone(s["env"]["CCA_USE"])
+        self.assertIsNone(s["env"]["CCA_SHELL"])  # a nested session can't close the terminal's
+        self.assertEqual(s["args"], ["--print-ish", "hi"])
+
+    def test_which_says_why(self):
+        r = self.sb.run("which", cwd=self.mapped)
+        self.assertEqual(r.stdout.strip(), "acme")
+        self.assertIn("folder", r.stderr)
+        r = self.sb.run("which", cwd=self.mapped, CCA_USE="globex")
+        self.assertEqual(r.stdout.strip(), "globex")
+        self.assertIn("this terminal", r.stderr)
+        r = self.sb.run("which", cwd=self.free)
+        self.assertEqual(r.stdout.strip(), "default")
+        r = self.sb.run("which", cwd=self.mapped, CLAUDECODE="1")
+        self.assertEqual(r.stdout.strip(), "default")
+        self.assertIn("inside a Claude session", r.stderr)
+        r = self.sb.run("which", cwd=self.free, CLAUDE_CONFIG_DIR=str(self.sb.acct("globex") / "claude"))
+        self.assertEqual(r.stdout.strip(), "globex")
+        self.assertIn("CLAUDE_CONFIG_DIR", r.stderr)
+
+    def test_ls_marks_the_account_used_here(self):
+        out = self.sb.run("ls", cwd=self.mapped, CCA_USE="globex").stdout
+        row = next(l for l in out.splitlines() if " globex " in f" {l} ")
+        self.assertTrue(row.lstrip().startswith("●"), out)
+        self.assertIn("this terminal", out)
+
+    def test_cca_use_needs_the_shell_function(self):
+        r = self.sb.run("use", "acme")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cca setup-shell", r.stderr)
+        self.assertEqual(self.sb.run("use", "--check", "acme").returncode, 0)
+        self.assertEqual(self.sb.run("use", "--check", "nope").returncode, 1)
+
+    def test_zsh_terminal_choice_is_never_exported(self):
+        if not shutil.which("zsh"):
+            self.skipTest("zsh not installed")
+        sb = self.sb
+        self.assertEqual(sb.run("setup-shell").returncode, 0)
+        snippet = sb.cca_home / "shell" / "cca.zsh"
+        script = f"""
+source {snippet}
+cd {self.mapped}
+cca use globex || exit 9
+claude --one
+printenv CCA_USE >/dev/null && echo EXPORTED
+command claude --two
+claude @acme --three
+cca use nope && exit 8
+print -r -- "still=$CCA_USE"
+cca use --off
+claude --four
+cd {self.free}
+claude --five
+"""
+        r = subprocess.run(["zsh", "-f", "-c", script], env=sb.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("EXPORTED", r.stdout)
+        self.assertIn("still=globex", r.stdout)
+        one, two, three, four, five = sb.records("session")[-5:]
+        self.assertEqual((one["args"], one["env"]["CCA_ACCOUNT"]), (["--one"], "globex"))
+        self.assertIsNone(one["env"]["CCA_USE"])
+        self.assertEqual(two["args"], ["--two"])
+        self.assertIsNone(two["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertIsNone(two["env"]["CCA_USE"])
+        self.assertEqual((three["args"], three["env"]["CCA_ACCOUNT"]), (["--three"], "acme"))
+        self.assertEqual((four["args"], four["env"]["CCA_ACCOUNT"]), (["--four"], "acme"))
+        self.assertEqual(five["args"], ["--five"])
+        self.assertIsNone(five["env"]["CLAUDE_CONFIG_DIR"])
+
+    def test_bash_snippet_works_the_same(self):
+        sb = self.sb
+        sb.run("which")  # any command writes the snippets
+        snippet = sb.cca_home / "shell" / "cca.bash"
+        script = f"""
+source {snippet}
+cd {self.mapped}
+cca use globex || exit 9
+claude --one
+printenv CCA_USE >/dev/null && echo EXPORTED
+claude @acme --two
+cca use --off
+claude --three
+"""
+        r = subprocess.run(["bash", "--norc", "-c", script], env=sb.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("EXPORTED", r.stdout)
+        one, two, three = sb.records("session")[-3:]
+        self.assertEqual(one["env"]["CCA_ACCOUNT"], "globex")
+        self.assertEqual(two["env"]["CCA_ACCOUNT"], "acme")
+        self.assertEqual(three["env"]["CCA_ACCOUNT"], "acme")  # the folder's account again
+
+    # --- the picker, through a real pseudo-terminal
+
+    def pick(self, steps, *args, cwd=None):
+        sb = self.sb
+        argv = ["/usr/bin/python3", str(CCA), *args]
+        return run_pty(argv, sb.env(), str(cwd or self.free), steps=steps, timeout=30)
+
+    def test_picker_arrow_down_and_enter(self):
+        # rows: default, acme, globex; this folder uses default, so it starts there
+        code, out = self.pick([("quit", "\x1b[B"), ("quit", "\r")])
+        self.assertEqual(code, 0, out)
+        s = self.sb.records("session")[-1]
+        self.assertEqual((s["env"]["CCA_ACCOUNT"], s["args"]), ("acme", []))
+
+    def test_picker_starts_on_the_account_used_here(self):
+        code, out = self.pick([("quit", "\r")], cwd=self.mapped)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.sb.records("session")[-1]["env"]["CCA_ACCOUNT"], "acme")
+
+    def test_picker_continue_the_last_chat_on_another_account(self):
+        code, out = self.pick([("quit", "3"), ("quit", "c")], "@", "--model", "x", cwd=self.mapped)
+        self.assertEqual(code, 0, out)
+        s = self.sb.records("session")[-1]
+        self.assertEqual((s["env"]["CCA_ACCOUNT"], s["args"]), ("globex", ["--continue", "--model", "x"]))
+
+    def test_picker_resume_picks_an_older_chat(self):
+        code, out = self.pick([("quit", "2"), ("quit", "r")])
+        self.assertEqual(code, 0, out)
+        s = self.sb.records("session")[-1]
+        self.assertEqual((s["env"]["CCA_ACCOUNT"], s["args"]), ("acme", ["--resume"]))
+
+    def test_picker_sign_in_then_back_to_the_list(self):
+        logins = len(self.sb.records("login"))
+        code, out = self.pick([("quit", "2"), ("quit", "l"), ("Make a 1-year token now?", "n\n"),
+                               ("quit", "q")])
+        self.assertEqual(code, 130, out)
+        self.assertEqual(len(self.sb.records("login")), logins + 1)
+        self.assertEqual(self.sb.records("login")[-1]["env"]["CCA_ACCOUNT"], "acme")
+        self.assertIn("signed in as ops@acme.test", out)
+        self.assertEqual(self.sb.records("session"), [])
+
+    def test_picker_l_on_your_default_account_explains(self):
+        code, out = self.pick([("quit", "1"), ("quit", "l"), ("/login", "q")])
+        self.assertEqual(code, 130, out)
+
+    def test_picker_remembers_the_folder(self):
+        code, out = self.pick([("quit", "3"), ("quit", "m"), ("now uses 'globex'", "q")])
+        self.assertEqual(code, 130, out)
+        self.assertEqual(self.sb.records("session"), [])
+        self.assertEqual(self.sb.run("which", cwd=self.free).stdout.strip(), "globex")
+
+    def test_picker_asks_before_replacing_a_mapping(self):
+        code, out = self.pick([("quit", "3"), ("quit", "m"), ("Switch it to 'globex'? y/n", "n"),
+                               ("Left it as it was", "\x1b")], cwd=self.mapped)
+        self.assertEqual(code, 130, out)
+        self.assertEqual(self.sb.run("which", cwd=self.mapped).stdout.strip(), "acme")
+
+    def test_picker_escape_starts_nothing(self):
+        code, out = self.pick([("quit", "\x1b")])
+        self.assertEqual(code, 130, out)
+        self.assertEqual(self.sb.records("session"), [])
+        self.assertIn("\x1b[?25h", out)  # the cursor is back
+
+    def test_offers_to_sign_in_when_an_account_cant_start(self):
+        sb = self.sb
+        p = sb.acct("acme") / "claude" / ".credentials.json"
+        c = json.loads(p.read_text())
+        c["claudeAiOauth"]["refreshTokenExpiresAt"] = (time.time() - 3600) * 1000
+        p.write_text(json.dumps(c))
+        code, out = run_pty(["/usr/bin/python3", str(CCA), "acme", "-c"], sb.env(), str(self.free),
+                            steps=[("Sign in to 'acme' now?", "y\n"), ("Make a 1-year token now?", "n\n")],
+                            timeout=30)
+        self.assertEqual(code, 0, out)
+        s = sb.records("session")[-1]
+        self.assertEqual((s["env"]["CCA_ACCOUNT"], s["args"]), ("acme", ["-c"]))
+        self.assertEqual(len(sb.records("login")), 3)  # two in setUp, one here
+
+    # --- the global account
+
+    def test_global_account_for_folders_without_a_mapping(self):
+        sb = self.sb
+        r = sb.run("global", "globex")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r, s = self.plain()
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "globex")
+        self.assertIn("your global account, set with cca global", r.stderr)
+        r, s = self.plain(cwd=self.mapped)          # a mapped folder keeps its account
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "acme")
+        r, s = self.plain(CCA_USE="default")        # this terminal's choice still wins
+        self.assertIsNone(s["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertIn("Global account: 'globex'", sb.run("global").stderr)
+        self.assertIn("every folder without a mapping", sb.run("ls").stdout)
+        self.assertEqual(sb.run("global", "--off").returncode, 0)
+        r, s = self.plain()
+        self.assertIsNone(s["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertIn("no global account", sb.run("global").stderr)
+        self.assertEqual(sb.run("global", "nope").returncode, 1)
+
+
+# ------------------------------------------- inside a session: /account-*
+
+USAGE = {"five_hour": {"used": 97, "resets_at": 0}, "seven_day": {"used": 40, "resets_at": 0}}
+
+
+class UsageTests(unittest.TestCase):
+    """Plan limits, read from what each account's status line saved."""
+
+    def setUp(self):
+        self.m = load_module()
+        self.tmp = Path(tempfile.mkdtemp(prefix="cca-usage-"))
+        self.acct = self.m.Account("x")
+        self.acct.dir = self.tmp
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def usage(self, data, now=1000.0):
+        f = self.tmp / "cache" / "summit" / "claude-usage.json"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(data if isinstance(data, str) else json.dumps(data))
+        return self.m.plan_usage(self.acct, now=now)
+
+    def test_windows_left_and_reset(self):
+        u = self.usage({"five_hour": {"used": 91, "resets_at": 2000}, "seven_day": {"used": 5, "resets_at": 9000},
+                        "updated": 900})
+        self.assertEqual(u["five_hour"], {"left": 9, "resets": 2000})
+        self.assertEqual(u["seven_day"], {"left": 95, "resets": 9000})
+        self.assertEqual(u["updated"], 900)
+        # a window whose reset time has passed is full again
+        u = self.usage({"five_hour": {"used": 91, "resets_at": 500}, "seven_day": None, "updated": 400})
+        self.assertEqual(u["five_hour"], {"left": 100, "resets": None})
+        self.assertIsNone(u["seven_day"])  # this plan has no weekly limit
+
+    def test_an_ended_window_is_full_and_nothing_seen_is_none(self):
+        u = self.usage({"five_hour": None, "seven_day": {"used": 10, "resets_at": 5000},
+                        "ended": {"five_hour": 800}, "updated": 900})
+        self.assertEqual(u["five_hour"], {"left": 100, "resets": None})
+        self.assertIsNone(self.usage({"five_hour": None, "seven_day": None, "updated": 900}))
+        self.assertIsNone(self.usage("{broken"))
+        self.assertIsNone(self.usage({"five_hour": {"used": -1}}))
+
+    def test_limits_come_from_the_wrapper_without_a_summit_status_line(self):
+        # cca's status-line wrapper keeps Claude Code's last update; no status line of your own needed
+        self.acct.dir.mkdir(parents=True, exist_ok=True)
+        (self.acct.dir / "statusline.cmd").write_text("")
+        update = {"session_id": "s", "rate_limits": {"five_hour": {"used_percentage": 12.6, "resets_at": 4000},
+                                                     "seven_day": {"used_percentage": 40, "resets_at": 9000}}}
+        r = subprocess.run(["bash", "-c", self.m.STATUSLINE_SH], input=json.dumps(update), text=True,
+                           capture_output=True, env={**os.environ, "CCA_ACCOUNT_DIR": str(self.acct.dir),
+                                                     "CCA_ACCOUNT": "x"})
+        self.assertIn("◆ x", r.stdout)
+        # an update without limits leaves the saved figures alone
+        subprocess.run(["bash", "-c", self.m.STATUSLINE_SH], input='{"session_id": "s"}', text=True,
+                       capture_output=True, env={**os.environ, "CCA_ACCOUNT_DIR": str(self.acct.dir)})
+        saved = self.acct.dir / "cache" / "cca" / "status.json"
+        self.assertIn("rate_limits", saved.read_text())
+        self.assertEqual(oct(saved.stat().st_mode & 0o777), "0o600")
+        u = self.m.plan_usage(self.acct, now=1000)
+        self.assertEqual(u["five_hour"], {"left": 88, "resets": 4000})
+        self.assertEqual(u["seven_day"], {"left": 60, "resets": 9000})
+        # a status line's own file, when there is one, wins (it knows more)
+        self.assertEqual(self.usage({"five_hour": None, "seven_day": {"used": 5, "resets_at": 9000},
+                                     "updated": 900})["seven_day"], {"left": 95, "resets": 9000})
+
+    def test_text_names_both_windows_and_the_age(self):
+        u = {"five_hour": {"left": 9, "resets": None}, "seven_day": {"left": 95, "resets": None},
+             "updated": time.time() - 3 * 3600}
+        self.assertEqual(self.m.usage_text(u), "5h 9% · week 95% left (3 h ago)")
+        self.assertEqual(self.m.usage_text(None), "limits not seen yet")
+        self.assertEqual(self.m.usage_rank(u), 9)
+
+
+class DaysLeftTests(unittest.TestCase):
+    """`cca ls` and the pickers count a sign-in's days the same way."""
+
+    def test_table_and_picker_agree(self):
+        m = load_module()
+        li = {"signed_in": True, "expires": time.time() + 27.6 * 86400}
+        self.assertTrue(m.describe_signin(li).endswith("(28d)"), m.describe_signin(li))
+        self.assertEqual(m._left(li["expires"]), "28 days left")
+        soon = time.time() + 5.5 * 3600
+        self.assertEqual((m._left(soon), m._left(soon, short=True)), ("5 h left", "5h"))
+
+
+class TrustTests(unittest.TestCase):
+    """The trust you gave a folder goes with the conversation to the account it
+    moves to, so Claude doesn't stop there to ask again."""
+
+    def setUp(self):
+        self.m = load_module()
+        self.m.count_sessions = lambda: {}
+        self.tmp = Path(tempfile.mkdtemp(prefix="cca-trust-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def acct(self, name, projects, default=False):
+        d = self.tmp / name
+        d.mkdir()
+        (d / ".claude.json").write_text(json.dumps({"userID": name, "projects": projects}))
+        return SimpleNamespace(is_default=default, claude=d, global_json=d / ".claude.json")
+
+    def test_the_nearest_trusted_folder_is_carried_and_nothing_else(self):
+        yes = {"hasTrustDialogAccepted": True}
+        frm = self.acct("a", {"/": yes, "/w": {**yes, "allowedTools": ["Bash"]}, "/w/p/q": yes})
+        to = self.acct("b", {"/w": {"lastCost": 2}, "/x": {"hasTrustDialogAccepted": False}})
+        self.m.carry_trust(frm, to, ["/w/p"])
+        g = json.loads(to.global_json.read_text())
+        self.assertEqual(g["projects"], {"/w": {"lastCost": 2, "hasTrustDialogAccepted": True},
+                                         "/x": {"hasTrustDialogAccepted": False}})
+        self.assertEqual(g["userID"], "b")
+
+    def test_left_alone(self):
+        yes = {"hasTrustDialogAccepted": True}
+        cases = (
+            ({"/w": yes}, {"/": yes}, "/w/p"),           # already trusted there
+            ({"/w": {"allowedTools": []}}, {}, "/w/p"),  # never trusted on the first account
+            ({"/w": yes}, {}, "/wx"),                    # /w trusts /w/..., not /wx
+        )
+        for i, (frm_p, to_p, folder) in enumerate(cases):
+            frm, to = self.acct(f"a{i}", frm_p), self.acct(f"b{i}", to_p)
+            before = to.global_json.read_bytes()
+            self.m.carry_trust(frm, to, [folder])
+            self.assertEqual(to.global_json.read_bytes(), before, (frm_p, to_p, folder))
+        frm = self.acct("src", {"/w": yes})
+        mine = self.acct("mine", {}, default=True)  # your own ~/.claude.json
+        busy = self.acct("busy", {})
+        self.m.count_sessions = lambda: {str(busy.claude): 1}  # one of its sessions is running
+        for to in (mine, busy):
+            before = to.global_json.read_bytes()
+            self.m.carry_trust(frm, to, ["/w"])
+            self.assertEqual(to.global_json.read_bytes(), before, to.claude.name)
+
+
+class CarryOnTests(unittest.TestCase):
+    """/account-switch and friends: the session closes, and the conversation
+    carries on in the same terminal (zsh function + `cca carry-on`)."""
+
+    def setUp(self):
+        if not shutil.which("zsh"):
+            self.skipTest("zsh not installed")
+        self.sb = Sandbox()
+        self.sb.add("acme", "ops@acme.test")
+        self.sb.add("globex", "dev@globex.test")
+        self.work = self.sb.root / "work"
+        self.work.mkdir()
+        self.assertEqual(self.sb.run("setup-shell").returncode, 0)
+        self.snippet = self.sb.cca_home / "shell" / "cca.zsh"
+        self.once = self.sb.root / "ran-once"
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def zsh(self, body, steps=None, **env):
+        """Run `body` in zsh with cca's shell setup, like a terminal. With
+        steps, in a pseudo-terminal (for questions and the picker)."""
+        script = f"source {self.snippet}\ncd {self.work}\n{body}\nprint -r -- \"rc=$? use=${{CCA_USE-unset}}\"\n"
+        env = self.sb.env(**{"FAKE_RUN_ONCE": str(self.once), "FAKE_TRANSCRIPT": "1", **env})
+        if steps is None:
+            r = subprocess.run([shutil.which("zsh"), "-f", "-c", script], env=env, capture_output=True, text=True,
+                               timeout=60)
+            return r.returncode, r.stdout + r.stderr
+        return run_pty([shutil.which("zsh"), "-f", "-c", script], env, str(self.work), steps=steps, timeout=60)
+
+    def ran(self):
+        """What the in-session command printed."""
+        return self.once.read_text() if self.once.exists() else ""
+
+    def sessions(self):
+        return [(s["env"]["CCA_ACCOUNT"] or "default", s["args"], s["sid"]) for s in self.sb.records("session")]
+
+    def test_switch_carries_the_same_conversation_on_to_the_other_account(self):
+        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes")
+        (a, a_args, sid), (b, b_args, b_sid) = self.sessions()
+        self.assertEqual((a, a_args), ("acme", []))
+        self.assertEqual((b, b_args, b_sid), ("globex", ["--resume", sid], sid))
+        self.assertIn("carries on as 'globex'", self.ran())
+        self.assertIn("Carrying the conversation on to 'globex'", out)
+        self.assertIn("carried on from 'acme'", out)  # the banner says why
+        s1, s2 = self.sb.records("session")
+        self.assertTrue(s1["env"]["CCA_SHELL"])
+        self.assertEqual(s1["env"]["CCA_SHELL"], s2["env"]["CCA_SHELL"])
+        self.assertIn(str(self.sb.cca_home / "mod"), s1["env"]["CLAUDE_CODE_PLUGIN_DIRS"])
+        self.assertEqual(list((self.sb.cca_home / "run").iterdir()), [])  # the note is used up
+
+    def test_the_folder_stays_trusted_on_the_account_it_moves_to(self):
+        def trusted(name):
+            g = json.loads((self.sb.acct(name) / "claude" / ".claude.json").read_text())
+            return (g.get("projects", {}).get(top) or {}).get("hasTrustDialogAccepted")
+        top = str(self.sb.root)  # a folder above the one Claude runs in
+        p = self.sb.acct("acme") / "claude" / ".claude.json"
+        g = json.loads(p.read_text())
+        g.setdefault("projects", {})[top] = {"hasTrustDialogAccepted": True}
+        p.write_text(json.dumps(g))
+        busy = subprocess.Popen([str(self.sb.bin / "claude")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env=self.sb.env(CLAUDE_CONFIG_DIR=str(self.sb.acct("globex") / "claude"),
+                                                FAKE_SESSION_SLEEP="30", FAKE_LOG=str(self.sb.root / "busy.log")))
+        try:
+            time.sleep(0.5)
+            code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes")
+            self.assertIsNone(trusted("globex"))  # one of globex's sessions is running: its file is left alone
+            sid = self.sessions()[0][2]
+            self.assertIn("hasn't trusted this folder yet, so Claude asks first", out)  # so it says what to do
+            self.assertIn(f"claude @acme --resume {sid}", out)
+        finally:
+            busy.kill()
+            busy.wait()
+        self.once.unlink()
+        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes")
+        self.assertIs(trusted("globex"), True)
+        self.assertNotIn("Claude asks first", out)
+        self.assertEqual([x[0] for x in self.sessions()], ["acme", "globex", "acme", "globex"])
+
+    def test_slash_command_through_the_snippet_inside_the_session(self):
+        # the Bash tool loads your shell functions; inside a session they must
+        # leave the session's own variables alone
+        cmd = f"zsh -f -c 'source {self.snippet}; cca slash account-switch globex'"
+        code, out = self.zsh("claude", FAKE_RUN=cmd)
+        self.assertEqual([x[:2] for x in self.sessions()],
+                         [("default", []), ("globex", ["--resume", self.sessions()[0][2]])])
+
+    def test_picker_in_the_terminal_when_no_account_is_named(self):
+        code, out = self.zsh("claude @acme", steps=[("back to 'acme'", "\x1b[B"), ("back to 'acme'", "\r")],
+                             FAKE_RUN="cca switch --yes")
+        names = [x[:2] for x in self.sessions()]
+        self.assertEqual(names[1], ("globex", ["--resume", self.sessions()[0][2]]), out)
+        self.assertIn("Carry the conversation on to which account?", out)
+
+    def test_picker_quit_goes_back_to_the_same_conversation(self):
+        code, out = self.zsh("claude @acme", steps=[("back to 'acme'", "q")], FAKE_RUN="cca switch --yes")
+        sid = self.sessions()[0][2]
+        self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("acme", ["--resume", sid])], out)
+        self.assertIn("Back to the conversation on 'acme'", out)
+
+    def test_an_account_that_cant_start_sends_it_back(self):
+        p = self.sb.acct("globex") / "claude" / ".credentials.json"
+        p.unlink()  # globex isn't signed in, and has no token
+        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes")
+        sid = self.sessions()[0][2]
+        self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("acme", ["--resume", sid])], out)
+        self.assertIn("'globex' isn't signed in", out)
+
+    def test_no_messages_yet_starts_fresh_there(self):
+        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes", FAKE_TRANSCRIPT=None)
+        self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("globex", [])], out)
+        self.assertIn("had no messages yet", out)
+
+    def test_another_organisation_asks_when_claude_did_it(self):
+        # `cca switch` without --yes is what Claude itself would run
+        self.sb.run("login", "globex", FAKE_LOGIN_ORG="Globex Inc")
+        code, out = self.zsh("claude @acme", steps=[("Everything in it goes to that account", "n\n")],
+                             FAKE_RUN="cca switch globex")
+        self.assertIn("'globex' (Globex Inc)?", out)
+        sid = self.sessions()[0][2]
+        self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("acme", ["--resume", sid])], out)
+
+    def test_the_same_organisation_doesnt_ask(self):
+        code, out = self.zsh("claude @acme", steps=[], FAKE_RUN="cca switch globex")  # a terminal, to ask in
+        self.assertNotIn("Everything in it goes", out)
+        self.assertEqual(self.sessions()[1][0], "globex")
+
+    def test_only_a_session_cca_runs_inside_can_be_closed(self):
+        # CLAUDE_PID must be an ancestor of cca itself, so nothing outside a
+        # session (or in another one) can close it with borrowed variables
+        m = load_module()
+        child = subprocess.Popen(["sleep", "30"])
+        try:
+            env = {"CLAUDE_CODE_SESSION_ID": "0f0e7a3c-1111-2222-3333-444455556666", "CLAUDE_PID": str(child.pid),
+                   "CCA_SHELL": str(os.getpid())}
+            self.assertIsNone(m.Session(env).waiting_shell())
+            env["CLAUDE_PID"] = str(os.getppid())  # a real ancestor, but its parent isn't CCA_SHELL
+            self.assertIsNone(m.Session(env).waiting_shell())
+        finally:
+            child.kill()
+            child.wait()
+
+    def test_refuses_where_it_cant_carry_on(self):
+        sb = self.sb
+        r = sb.run("switch", "globex")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("inside a Claude session", r.stderr)
+        # started without the shell setup: nothing waits to reopen it
+        code, out = self.zsh("command cca acme", FAKE_RUN="CCA_SHELL= cca switch globex --yes", FAKE_AFTER_RUN="0")
+        self.assertIn("can't reopen by itself", self.ran())
+        self.assertIn("claude @globex --resume", self.ran())
+        self.assertEqual(len(self.sessions()), 1)
+        # a shell that isn't this session's parent
+        self.once.unlink()
+        code, out = self.zsh("claude @acme", FAKE_RUN="CCA_SHELL=1 cca switch globex --yes", FAKE_AFTER_RUN="0")
+        self.assertIn("can't reopen by itself", self.ran())
+        self.assertEqual(len(self.sessions()), 2)
+        for cmd, says in (("cca switch acme", "already on 'acme'"), ("cca switch nope", "No account called 'nope'")):
+            self.once.unlink()
+            self.zsh("claude @acme", FAKE_RUN=cmd, FAKE_AFTER_RUN="0")
+            self.assertIn(says, self.ran())
+        self.assertEqual(len(self.sessions()), 4)
+        self.assertFalse((sb.cca_home / "run").exists() and any((sb.cca_home / "run").iterdir()))
+
+    def test_stale_or_foreign_notes_are_ignored(self):
+        sb = self.sb
+        run = sb.cca_home / "run"
+        run.mkdir(exist_ok=True)
+        note = {"v": 1, "action": "switch", "account": "globex", "session": "0f0e7a3c-1111-2222-3333-444455556666",
+                "from": "acme", "confirmed": True, "created": time.time() - 3600}
+        (run / "4242.json").write_text(json.dumps(note))
+        r = sb.run("carry-on", "4242", CCA_SHELL="4242")
+        self.assertEqual((r.returncode, sb.records("session")), (0, []))
+        self.assertFalse((run / "4242.json").exists())
+        note["created"] = time.time()
+        (run / "4242.json").write_text(json.dumps(note))
+        r = sb.run("carry-on", "4242", CCA_SHELL="5151")   # not this terminal's note
+        self.assertEqual(sb.records("session"), [])
+        (run / "4242.json").write_text(json.dumps(note))
+        r = sb.run("carry-on", "4242", CCA_SHELL="4242")
+        self.assertEqual(sb.records("session")[-1]["env"]["CCA_ACCOUNT"], "globex")
+
+    def test_account_login_renews_then_carries_on(self):
+        logins = len(self.sb.records("login"))
+        code, out = self.zsh("claude @acme", steps=[("Make a 1-year token now?", "n\n")],
+                             FAKE_RUN="cca slash account-login")
+        self.assertEqual(len(self.sb.records("login")), logins + 1, out)
+        self.assertEqual(self.sb.records("login")[-1]["env"]["CCA_ACCOUNT"], "acme")
+        sid = self.sessions()[0][2]
+        self.assertEqual(self.sessions()[1][:2], ("acme", ["--resume", sid]), out)
+
+    def test_account_add_then_carries_on(self):
+        code, out = self.zsh("claude", steps=[("Make a 1-year token now?", "n\n")],
+                             FAKE_RUN="cca slash account-add initech it@initech.test")
+        self.assertTrue((self.sb.acct("initech") / "account.json").exists(), out)
+        sid = self.sessions()[0][2]
+        self.assertEqual(self.sessions()[1][:2], ("default", ["--resume", sid]), out)
+        # a bad name is refused before anything closes
+        self.once.unlink()
+        self.zsh("claude", FAKE_RUN="cca slash account-add Bad!", FAKE_AFTER_RUN="0")
+        self.assertIn("won't work as a name", self.ran())
+
+    def test_account_use_sets_this_terminal_once_the_session_ends(self):
+        body = "claude @acme\nprintenv CCA_USE >/dev/null && echo EXPORTED\nclaude"
+        code, out = self.zsh(body, FAKE_RUN="cca slash account-use globex", FAKE_AFTER_RUN="0")
+        self.assertIn("this terminal uses **globex**", self.ran())
+        self.assertIn("use=globex", out)
+        self.assertNotIn("EXPORTED", out)
+        self.assertEqual([x[0] for x in self.sessions()], ["acme", "globex"])
+
+    def test_usage_json_hands_desktop_widgets_every_account(self):
+        sb = self.sb
+        now = time.time()
+        for name, used, ts in (("globex", 70, now - 60), ("acme", 10, now - 3600)):
+            f = sb.acct(name) / "cache" / "summit" / "claude-usage.json"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"five_hour": None, "seven_day": {"used": used, "resets_at": now + 86400},
+                                     "updated": ts}))
+        r = sb.run("usage", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        self.assertEqual(d["latest"], "globex")   # its status line reported last
+        rows = {a["name"]: a for a in d["accounts"]}
+        self.assertEqual(set(rows), {"default", "acme", "globex"})
+        self.assertEqual(rows["globex"]["seven_day"]["used"], 70)
+        self.assertEqual(rows["globex"]["seven_day"]["left"], 30)
+        self.assertIsNone(rows["globex"]["five_hour"])
+        self.assertIsNone(rows["default"]["seven_day"])
+        r = sb.run("usage")
+        self.assertIn("globex", r.stdout)
+        self.assertIn("week 30% left", r.stdout)
+
+    def test_accounts_lists_limits_and_marks_this_conversation(self):
+        sb = self.sb
+        f = sb.acct("globex") / "cache" / "summit" / "claude-usage.json"
+        f.parent.mkdir(parents=True)
+        f.write_text(json.dumps({"five_hour": {"used": 20, "resets_at": time.time() + 3600},
+                                 "seven_day": {"used": 70, "resets_at": time.time() + 86400},
+                                 "updated": time.time()}))
+        env = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "0f0e7a3c-1111-2222-3333-444455556666",
+               "CLAUDE_PID": "1", "CLAUDE_CONFIG_DIR": str(sb.acct("acme") / "claude")}
+        r = sb.run("slash", "accounts", **env)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("**This conversation:** `acme`", r.stdout)
+        # a Markdown table (Claude draws it): one row per account, columns kept
+        rows = {c[2].strip("* "): c for c in (l.split("|") for l in r.stdout.splitlines() if l.startswith("|"))
+                if len(c) == 10}
+        self.assertEqual(set(rows) - {"Account", ":-:", "---"}, {"default", "acme", "globex"}, r.stdout)
+        self.assertEqual(rows["globex"][3].strip(), "🟢 5h **80%** · 🟡 week **30%**")
+        self.assertEqual((rows["acme"][1].strip(), rows["acme"][2].strip()), ("●", "**acme**"))
+        self.assertEqual(rows["globex"][1].strip(), "")
+        self.assertEqual(r.stderr, "")  # all on stdout, for the transcript
+        # the choice the mod shows: most limit left first, and never fewer than two options
+        r = sb.run("slash", "account-switch", CCA_ASK="1", **env)
+        ask = json.loads(r.stdout)["ask"]
+        self.assertEqual([o["value"] for o in ask["options"]], ["globex", "default"])
+        self.assertIn("5h 80% · week 30% left", ask["options"][0]["label"])
+        self.assertEqual(ask["then"], ["slash", "account-switch", "--raw"])
+        sb.run("rm", "globex", "--yes")
+        ask = json.loads(sb.run("slash", "account-switch", CCA_ASK="1", **env).stdout)["ask"]
+        self.assertEqual([o["value"] for o in ask["options"]], ["default", "--all-accounts"])
+
+    def test_map_and_global_from_inside(self):
+        sb = self.sb
+        env = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "0f0e7a3c-1111-2222-3333-444455556666",
+               "CLAUDE_PID": "1", "CLAUDE_CONFIG_DIR": str(sb.acct("acme") / "claude")}
+        r = sb.run("slash", "account-map", cwd=self.work, **env)   # this session's account
+        self.assertIn("now uses **acme**", r.stdout)
+        self.assertTrue(r.stdout.startswith("✅ "), r.stdout)  # drawn as Markdown in Claude
+        self.assertEqual(sb.run("which", cwd=self.work).stdout.strip(), "acme")
+        sb.run("slash", "account-map", "--raw", "--off", cwd=self.work, **env)
+        self.assertEqual(sb.run("which", cwd=self.work).stdout.strip(), "default")
+        sb.run("slash", "account-global", "--raw", "globex", **env)
+        self.assertEqual(sb.run("which", cwd=self.work).stdout.strip(), "globex")
+
+    def test_wrong_names_get_a_suggestion(self):
+        sb = self.sb
+        env = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "0f0e7a3c-1111-2222-3333-444455556666",
+               "CLAUDE_PID": "1", "CLAUDE_CONFIG_DIR": str(sb.acct("acme") / "claude")}
+        # in Claude with the mod: the arrow-key choice, likeliest first
+        r = sb.run("slash", "account-switch", "--raw", "globx", CCA_ASK="1", **env)
+        ask = json.loads(r.stdout)["ask"]
+        self.assertTrue(ask["question"].startswith("There's no account called 'globx'."), ask)
+        self.assertEqual(ask["options"][0]["value"], "globex")
+        # through the command files, or a terminal: the error says what you meant
+        r = sb.run("slash", "account-map", "--raw", "acm", cwd=self.work, **env)
+        self.assertIn("❌ No account called **acm**. Did you mean **acme**?", r.stdout)
+        r = sb.run("login", "globexx")
+        self.assertIn("Did you mean 'globex'?", r.stderr)
+        r = sb.run("lss")
+        self.assertIn("Did you mean `cca ls`?", r.stderr)
+
+    def test_arrow_key_choice_pages_and_every_command_asks(self):
+        sb = self.sb
+        for n in ("a1", "a2", "a3", "a4"):
+            sb.add(n, f"{n}@x.test")
+        env = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "0f0e7a3c-1111-2222-3333-444455556666",
+               "CLAUDE_PID": "1", "CLAUDE_CONFIG_DIR": str(sb.acct("acme") / "claude"), "CCA_ASK": "1"}
+        seen, page = [], "account-switch"
+        args = ["slash", "account-switch"]
+        for _ in range(5):
+            ask = json.loads(sb.run(*args, **env).stdout)["ask"]
+            self.assertLessEqual(len(ask["options"]), 4)
+            values = [o["value"] for o in ask["options"]]
+            seen += [v for v in values if not v.startswith("--")]
+            more = [v for v in values if v.startswith("--page=")]
+            if not more:
+                break
+            args = ["slash", "account-switch", "--raw", more[0]]
+        self.assertEqual(sorted(seen), ["a1", "a2", "a3", "a4", "default", "globex"])  # all but this one
+        for cmd in ("account-map", "account-global", "account-use", "account-login"):
+            ask = json.loads(sb.run("slash", cmd, cwd=self.work, **env).stdout)["ask"]
+            self.assertEqual(ask["then"], ["slash", cmd, "--raw"], cmd)
+        ask = json.loads(sb.run("slash", "account-login", **env).stdout)["ask"]
+        self.assertEqual(ask["options"][0]["value"], "acme")  # this conversation's own first
+        r = sb.run("slash", "account-use", "--raw", "--cancel", **env)
+        self.assertIn("Left as it was.", r.stdout)
+
+    def test_typeahead_names(self):
+        sb = self.sb
+        env = {"CLAUDE_CONFIG_DIR": str(sb.acct("acme") / "claude")}
+        d = json.loads(sb.run("slash", "complete", **env).stdout)
+        self.assertEqual(d["current"], "acme")
+        self.assertEqual([n["name"] for n in d["names"]], ["default", "acme", "globex"])
+        self.assertIn("signed in", d["names"][1]["description"])
+
+    def test_rename_an_account_and_your_default(self):
+        sb = self.sb
+        sb.run("map", "globex", str(self.work))
+        r = sb.run("rename", "globex", "glx")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sb.run("which", cwd=self.work).stdout.strip(), "glx")  # the mapping came along
+        self.assertFalse(os.path.lexists(sb.cca_home / "accounts" / "globex"))  # nothing running: no link
+        self.assertEqual(json.loads((sb.acct("glx") / "account.json").read_text()).get("email"), "dev@globex.test")
+        self.assertNotEqual(sb.run("rename", "glx", "acme").returncode, 0)  # taken
+        # your default account only gets a name; ~/.claude stays where it is
+        self.assertEqual(sb.run("rename", "default", "me-ks").returncode, 0)
+        out = sb.run("ls").stdout
+        self.assertIn("me-ks", out)
+        self.assertNotIn(" default ", out)
+        self.assertEqual(sb.run("map", "me-ks", str(self.work)).returncode, 0)
+        self.assertEqual(sb.run("which", cwd=self.work).stdout.strip(), "default")
+        self.assertIn("me-ks", sb.run("which", cwd=self.work).stderr + sb.run("ls").stdout)
+        code, out = self.zsh("claude @me-ks")
+        self.assertEqual(self.sessions()[-1][0], "default", out)
+        self.assertEqual(sb.run("rename", "me-ks", "default").returncode, 0)
+        self.assertIn(" default ", sb.run("ls").stdout)
+
+    def test_rename_keeps_running_sessions_working(self):
+        sb = self.sb
+        busy = subprocess.Popen([str(sb.bin / "claude")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env=sb.env(CLAUDE_CONFIG_DIR=str(sb.acct("globex") / "claude"),
+                                           FAKE_SESSION_SLEEP="30", FAKE_LOG=str(sb.root / "busy.log")))
+        try:
+            time.sleep(0.5)
+            self.assertEqual(sb.run("rename", "globex", "glx").returncode, 0)
+            link = sb.cca_home / "accounts" / "globex"
+            self.assertTrue(link.is_symlink())  # the running session's folder still works
+            self.assertTrue((link / "claude").is_dir())
+            self.assertNotIn("globex", sb.run("ls").stdout.split())  # but it isn't an account
+        finally:
+            busy.kill()
+            busy.wait()
+        sb.run("ls")
+        self.assertFalse(os.path.lexists(sb.cca_home / "accounts" / "globex"))  # gone once it ended
+
+    def test_command_files_and_the_mod(self):
+        sb = self.sb
+        cmds = sb.default / "commands"
+        names = sorted(p.stem for p in cmds.glob("*.md"))
+        self.assertEqual(names, sorted(["accounts", "account-switch", "account-map", "account-global",
+                                        "account-use", "account-login", "account-add", "account-rename"]))
+        md = (cmds / "account-map.md").read_text()
+        self.assertIn('argument-hint: "[account | --off]"', md)
+        self.assertIn("disable-model-invocation: true", md)
+        self.assertIn("!`cca slash account-map $ARGUMENTS`", md)
+        # a file of yours is never touched, an old one of cca's is brought up to date
+        (cmds / "accounts.md").write_text("my own\n")
+        (cmds / "account-use.md").write_text("old\n" + load_module().SLASH_MARK + "\n")
+        sb.run("which")
+        self.assertEqual((cmds / "accounts.md").read_text(), "my own\n")
+        self.assertIn("!`cca slash account-use", (cmds / "account-use.md").read_text())
+        r = sb.run("setup-shell", "--remove")
+        self.assertEqual(sorted(p.stem for p in cmds.glob("*.md")), ["accounts"])
+        sb.run("which")
+        self.assertEqual(sorted(p.stem for p in cmds.glob("*.md")), ["accounts"])  # stays off
+        ts = (sb.cca_home / "mod" / "hooks" / "register.ts").read_text()
+        self.assertIn(json.dumps(os.path.realpath(CCA)), ts)
+        for n in names:
+            self.assertIn(f'"name": "{n}"', ts)
+
+
+if __name__ == "__main__":
+    unittest.main()

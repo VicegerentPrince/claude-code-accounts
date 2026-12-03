@@ -1,0 +1,3847 @@
+#!/usr/bin/python3 -I
+"""cca: run Claude Code with several Claude accounts side by side.
+
+Each account gets its own Claude config folder, so it has its own sign-in and
+its own .claude.json. Sessions on different accounts can run at the same time
+and never overwrite each other's login. Your CLAUDE.md, settings, skills,
+agents, plugins, history and memory are shared from ~/.claude.
+
+`cca help` lists the commands. README.md next to this file explains how it
+works and what to re-check after a Claude Code upgrade.
+"""
+
+import codecs
+import difflib
+import errno
+import fcntl
+import getpass
+import json
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unicodedata
+from contextlib import contextmanager
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+HOME = Path.home()
+CCA_HOME = Path(os.environ.get("CCA_HOME") or HOME / ".claude-accounts")
+DEFAULT_DIR = Path(os.environ.get("CCA_DEFAULT_DIR") or HOME / ".claude")
+DEFAULT_JSON = Path(os.environ.get("CCA_DEFAULT_JSON") or HOME / ".claude.json")
+DEFAULT = "default"
+
+# Shared from ~/.claude into every account: your own configuration.
+SHARED_CONFIG = ("CLAUDE.md", "agents", "commands", "skills", "plugins",
+                 "output-styles", "hooks", "rules", "keybindings.json")
+# Shared so /resume, prompt history and memory work across accounts.
+SHARED_HISTORY = ("projects", "history.jsonl", "file-history", "paste-cache",
+                  "plans", "tasks", "session-env", "todos", "ide")
+# Made in ~/.claude when missing, so an account never grows its own copy.
+ENSURE_DIRS = ("projects", "file-history", "paste-cache", "plans", "tasks", "session-env")
+
+# Everything else in an account's folder stays with that account: the sign-in
+# (.credentials.json), .claude.json, the organisation's policy files
+# (remote-settings.json, policy-limits.json), background-agent state
+# (daemon, jobs, sessions) and caches.
+
+# Copied from ~/.claude.json when an account is made, so Claude skips its
+# first-run screens and knows your folders. Nothing tied to an account or an
+# organisation is copied.
+SEED_KEYS = (
+    "hasCompletedOnboarding", "lastOnboardingVersion", "lastReleaseNotesSeen",
+    "installMethod", "autoUpdates", "autoUpdatesProtectedForNative", "migrationVersion",
+    "opusProMigrationComplete", "sonnet1m45MigrationComplete",
+    "officialMarketplaceAutoInstallAttempted", "officialMarketplaceAutoInstalled",
+    "hasSeenTasksHint", "hasUsedBackslashReturn", "hasSeenAutoDefaultNotice",
+    "hasSeenAutoModeOutsideReadPrompt", "hasResetAutoModeOptInForDefaultOffer",
+    "hasOpenedAgentsView", "tipsHistory", "tipLifetimeShownCounts", "tipsHistoryByCommand",
+    "seenNotifications", "githubRepoPaths", "editorMode", "verbose", "theme",
+    "preferredNotifChannel", "shiftEnterKeyBindingInstalled", "mcpServers",
+)
+SEED_PROJECT_KEYS = (
+    "allowedTools", "mcpServers", "enabledMcpjsonServers", "disabledMcpjsonServers",
+    "hasTrustDialogAccepted", "hasClaudeMdExternalIncludesApproved",
+    "hasClaudeMdExternalIncludesWarningShown", "mcpContextUris",
+    "hasCompletedProjectOnboarding", "projectOnboardingSeenCount", "ignorePatterns",
+)
+
+# Removed before starting an account's session, so nothing inherited can sign
+# it in as someone else or tie it to the session cca was started from.
+AUTH_VARS = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR", "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_CODE_SESSIONS_OAUTH_TOKEN", "CLAUDE_CODE_ORGANIZATION_UUID",
+    "CLAUDE_CODE_RATE_LIMIT_TIER", "CLAUDE_CODE_HOST_CREDS_FILE",
+)
+SESSION_VARS = (
+    "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_ENV_FILE", "CLAUDE_PROJECT_DIR",
+    "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_SCRATCHPAD_DIR",
+)
+CCA_VARS = ("CCA_ACCOUNT", "CCA_ACCOUNT_DIR", "CCA_USE", "CCA_SHELL")
+
+COMMANDS = {"run", "add", "login", "token", "ls", "list", "status", "map", "unmap", "which",
+            "use", "pick", "global", "rename", "switch", "usage", "browser", "doctor", "rm", "remove", "reset-settings",
+            "setup-shell", "shell-init", "slash", "carry-on", "help", "version"}
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+ACCOUNT_REF_RE = re.compile(r"^@([a-z0-9][a-z0-9._-]{0,31})?$")   # `claude @acme`, `claude @`
+TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{40,1024}")
+SESSION_ID_RE = re.compile(r"^[0-9a-fA-F][0-9a-fA-F-]{7,63}$")
+CARRY_MAX_AGE = 120           # a note to carry a conversation on is acted on only this fresh
+DAY = 86400
+LOGIN_MARGIN = 10 * 60        # treat a sign-in this close to its end as ended
+WARN_LOGIN = 7 * DAY          # warn this long before a sign-in ends
+WARN_TOKEN = 30 * DAY         # warn this long before a 1-year token ends
+
+
+# ----------------------------------------------------------------- output
+
+class CcaError(Exception):
+    pass
+
+
+class NeedsSignIn(CcaError):
+    """The account can't start: no usable sign-in and no usable token."""
+
+    def __init__(self, msg, why):
+        super().__init__(msg)
+        self.why = why
+
+
+def die(msg):
+    raise CcaError(msg)
+
+
+def _tty(fd):
+    try:
+        return os.isatty(fd)
+    except (OSError, ValueError):
+        return False
+
+
+_COLOR = _tty(2) and not os.environ.get("NO_COLOR")
+
+
+def _c(code, s):
+    return f"\033[{code}m{s}\033[0m" if _COLOR else s
+
+
+def bold(s):
+    return _c("1", s)
+
+
+def dim(s):
+    return _c("2", s)
+
+
+def red(s):
+    return _c("31", s)
+
+
+def green(s):
+    return _c("32", s)
+
+
+def yellow(s):
+    return _c("33", s)
+
+
+def say(msg=""):
+    if isinstance(msg, str) and default_name() != DEFAULT:
+        alias = default_name()
+        msg = re.sub(r"(?<![\w/.-])(['@`])default\b(?![\w/-])", lambda m: m.group(1) + alias, msg)
+    print(msg, file=sys.stderr, flush=True)
+
+
+def warn(msg):
+    say(yellow("! ") + msg)
+
+
+def tilde(p):
+    s = str(p)
+    h = str(HOME)
+    return "~" + s[len(h):] if s == h or s.startswith(h + "/") else s
+
+
+def short_date(ts):
+    if not ts:
+        return "?"
+    t = time.localtime(ts)
+    if t.tm_year == time.localtime().tm_year:
+        return time.strftime("%b %-d", t)
+    return time.strftime("%b %-d %Y", t)
+
+
+def until(ts):
+    """'in 12 days (Dec 30)', 'in 5 h', or 'ended Dec 3'."""
+    left = ts - time.time()
+    if left <= 0:
+        return f"ended {short_date(ts)}"
+    if left < 3600:
+        return f"in {max(1, int(left // 60))} min"
+    if left < DAY:
+        return f"in {int(left // 3600)} h"
+    days = int(round(left / DAY))
+    return f"in {days} day{'s' if days != 1 else ''} ({short_date(ts)})"
+
+
+def parse_iso(s):
+    if not s:
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def confirm(question, default=False):
+    """Ask on the terminal (the question goes to stderr, so stdout stays clean)."""
+    if not _tty(0):
+        return default
+    hint = "[Y/n]" if default else "[y/N]"
+    sys.stderr.write(f"{question} {hint} ")
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    if not line:
+        say("")
+        return default
+    answer = line.strip().lower()
+    return default if not answer else answer in ("y", "yes")
+
+
+# ------------------------------------------------------------------ files
+
+def read_json(path, default=None):
+    """Read JSON. A missing file gives `default`; a broken one raises ValueError
+    after a few quick retries (Claude may be mid-write)."""
+    for attempt in range(4):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return default
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            if attempt == 3:
+                raise ValueError(f"{path} is not valid JSON ({e})") from None
+            time.sleep(0.05 * (attempt + 1))
+
+
+def try_json(path, default=None):
+    try:
+        return read_json(path, default)
+    except (ValueError, OSError):
+        return default
+
+
+def write_atomic(path, data, mode=0o600):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def write_json(path, obj, mode=0o600):
+    write_atomic(path, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode(), mode)
+
+
+def write_if_changed(path, text, mode=0o600):
+    data = text.encode()
+    try:
+        if Path(path).read_bytes() == data:
+            return False
+    except FileNotFoundError:
+        pass
+    write_atomic(path, data, mode)
+    return True
+
+
+@contextmanager
+def locked(path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+# -------------------------------------------------------- accounts, config
+
+class Account:
+    def __init__(self, name):
+        self.name = name
+        self.is_default = name == DEFAULT
+        if self.is_default:
+            self.dir = None
+            self.claude = DEFAULT_DIR
+            self.global_json = DEFAULT_JSON
+        else:
+            self.dir = CCA_HOME / "accounts" / name
+            self.claude = self.dir / "claude"
+            self.global_json = self.claude / ".claude.json"
+            self.token_file = self.dir / "token"
+            self.meta_file = self.dir / "account.json"
+            self.base_file = self.dir / "settings.base.json"
+            self.statusline_file = self.dir / "statusline.cmd"
+            self.browser_dir = self.dir / "browser"
+
+    def exists(self):
+        return self.is_default or self.meta_file.is_file()
+
+    def meta(self):
+        if self.is_default:
+            return {}
+        m = try_json(self.meta_file, {})
+        return m if isinstance(m, dict) else {}
+
+    def save_meta(self, meta):
+        write_json(self.meta_file, meta)
+
+
+def ensure_home():
+    for d in (CCA_HOME, CCA_HOME / "accounts", CCA_HOME / "bin", CCA_HOME / "shell"):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(CCA_HOME, 0o700)
+    os.chmod(CCA_HOME / "accounts", 0o700)
+
+
+def account_names():
+    root = CCA_HOME / "accounts"
+    try:
+        names = [p.name for p in root.iterdir() if not p.is_symlink() and (p / "account.json").is_file()]
+    except FileNotFoundError:
+        return []
+    return sorted(n for n in names if NAME_RE.match(n))
+
+
+_DEFAULT_NAME = None
+
+
+def default_name():
+    """What your default account (~/.claude) is called: 'default', or the name
+    `cca rename default <name>` gave it."""
+    global _DEFAULT_NAME
+    if _DEFAULT_NAME is None:
+        n = try_json(CCA_HOME / "config.json", {})
+        n = n.get("default_name") if isinstance(n, dict) else None
+        _DEFAULT_NAME = n if isinstance(n, str) and NAME_RE.match(n) and n != DEFAULT else DEFAULT
+    return _DEFAULT_NAME
+
+
+def shown(name):
+    return default_name() if name == DEFAULT else name
+
+
+def canon(name):
+    """The account a typed name means: your default account's own name counts too."""
+    return DEFAULT if isinstance(name, str) and name != DEFAULT and name == default_name() else name
+
+
+def did_you_mean(name, names=None):
+    """The accounts a mistyped name was probably meant to be, best first."""
+    names = names if names is not None else [DEFAULT] + account_names()
+    low = (name or "").lower().strip()
+    if not low:
+        return []
+    alias = {shown(n): n for n in names}
+    if default_name() != DEFAULT and DEFAULT in names:
+        found = did_you_mean(low, list(alias)) if low not in alias else [low]
+        return [alias[n] for n in found]
+    starts = [n for n in names if n.startswith(low)]
+    close = difflib.get_close_matches(low, names, n=3, cutoff=0.5)
+    inside = [n for n in names if len(low) >= 3 and low in n]
+    return list(dict.fromkeys(starts + close + inside))[:3]
+
+
+def get_account(name):
+    name = canon(name)
+    if name == DEFAULT:
+        return Account(DEFAULT)
+    if not NAME_RE.match(name or "") or not Account(name).exists():
+        near = did_you_mean(name)
+        known = ", ".join(shown(n) for n in [DEFAULT] + account_names())
+        die(f"No account called '{name}'." + (f" Did you mean {' or '.join(repr(shown(n)) for n in near)}?" if near else "")
+            + f" Accounts: {known}. Add one with: cca add {name or '<name>'}")
+    return Account(name)
+
+
+def validate_new_name(name):
+    if not name:
+        die("Give the account a short name, like the client's: cca add acme --email them@acme.com")
+    if not NAME_RE.match(name):
+        die(f"'{name}' won't work as a name. Use lowercase letters, digits, '.', '-' or '_' (up to 32).")
+    if name == DEFAULT or name in COMMANDS or name == "all":
+        die(f"'{name}' is taken by cca itself. Pick another name.")
+
+
+def load_config():
+    cfg = try_json(CCA_HOME / "config.json", None)
+    if cfg is None and (CCA_HOME / "config.json").exists():
+        die(f"{CCA_HOME / 'config.json'} is damaged. Fix or delete it (it only holds folder mappings).")
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg.setdefault("version", 1)
+    if not isinstance(cfg.get("routes"), list):
+        cfg["routes"] = []
+    cfg["routes"] = [r for r in cfg["routes"]
+                     if isinstance(r, dict) and isinstance(r.get("path"), str)
+                     and isinstance(r.get("account"), str)]
+    return cfg
+
+
+def save_config(cfg):
+    ensure_home()
+    write_json(CCA_HOME / "config.json", cfg)
+
+
+def norm_dir(p):
+    return os.path.realpath(os.path.expanduser(str(p)))
+
+
+def route_for(path, routes=None):
+    """The account mapped to `path` (longest mapped folder wins), or None."""
+    if routes is None:
+        routes = load_config()["routes"]
+    path = norm_dir(path)
+    best, best_len = None, -1
+    for r in routes:
+        rp = r["path"].rstrip("/") or "/"
+        if path == rp or path.startswith(rp if rp == "/" else rp + "/"):
+            if len(rp) > best_len:
+                best, best_len = r, len(rp)
+    return best
+
+
+def cwd_or_none():
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
+def account_for_config_dir(path):
+    """The account whose config folder `path` is (as in CLAUDE_CONFIG_DIR), or None."""
+    try:
+        p = Path(path).expanduser().resolve()
+        if p == DEFAULT_DIR.resolve():
+            return DEFAULT
+        if p.name == "claude" and p.parent.parent == (CCA_HOME / "accounts").resolve():
+            return p.parent.name if Account(p.parent.name).exists() else None
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+class Choice:
+    """Which account plain `claude` uses, and why.
+    kind: "account" (start `name`), "pass" (run claude untouched), "pick" (ask)."""
+
+    def __init__(self, kind, name=None, why="", args=(), note=None):
+        self.kind, self.name, self.why, self.args, self.note = kind, name, why, list(args), note
+
+
+def resolve(args=(), env=None, cwd=None):
+    """The one place that decides. In order: `claude @name`; a CLAUDE_CONFIG_DIR
+    already set; being inside a Claude session; this terminal's `cca use`; the
+    folder mapping; your default account."""
+    env = os.environ if env is None else env
+    args = list(args)
+    here = cwd or cwd_or_none()
+    m = ACCOUNT_REF_RE.match(args[0]) if args else None
+    if m:
+        name, rest = canon(m.group(1)), args[1:]
+        if name is None:
+            return Choice("pick", args=rest)
+        if name == DEFAULT or Account(name).exists():
+            return Choice("account", name, "", rest)
+        if not (here and os.path.lexists(os.path.join(here, name))):
+            known = ", ".join("@" + n for n in [DEFAULT] + account_names())
+            die(f"There's no account called '{name}'. Yours: {known}.\n"
+                f"  To send {args[0]} to Claude as a prompt instead: command claude {shlex.quote(args[0])}")
+        # a file or folder of that name is here, so it's a prompt like `claude @notes.md`
+    if env.get("CLAUDE_CONFIG_DIR"):
+        who = account_for_config_dir(env["CLAUDE_CONFIG_DIR"])
+        return Choice("pass", who, f"CLAUDE_CONFIG_DIR is set to {tilde(env['CLAUDE_CONFIG_DIR'])}", args)
+    if env.get("CLAUDECODE"):  # no CLAUDE_CONFIG_DIR, so that session is your default account
+        return Choice("pass", DEFAULT, "inside a Claude session, so it stays on that session's account", args)
+    try:
+        route = route_for(here) if here else None
+    except CcaError as e:
+        die(f"{e}\n  Use your default account meanwhile: command claude")
+    mapped = route["account"] if route else DEFAULT
+    use = canon(env.get("CCA_USE") or "")
+    if use:
+        if use != DEFAULT and not (NAME_RE.match(use) and Account(use).exists()):
+            die(f"This terminal is set to use '{use}', which no longer exists.\n"
+                f"  Choose another with `cca use <name>`, or follow folder mappings again: cca use --off")
+        note = None
+        if route and mapped != use:
+            where = "your global account" if route["path"] == "/" else f"the account for {tilde(route['path'])}"
+            note = (f"This terminal uses '{use}' (cca use), not '{mapped}', {where}. "
+                    f"Back to the folder's: cca use --off")
+        return Choice("account", use, "this terminal's choice", args, note)
+    if route:
+        if mapped != DEFAULT and not Account(mapped).exists():
+            fix = "cca global --off" if route["path"] == "/" else f"cca unmap {shlex.quote(tilde(route['path']))}"
+            die(f"{route_why(route).capitalize()} is '{mapped}', which no longer exists. "
+                f"Remove it with `{fix}`, or use your default account: command claude")
+        return Choice("account", mapped, route_why(route), args)
+    return Choice("account", DEFAULT, "no folder mapping here", args)
+
+
+def route_why(route):
+    return "your global account, set with cca global" if route["path"] == "/" else f"folder {tilde(route['path'])}"
+
+
+def folder_account(here):
+    """(name, why) for plain `claude` in `here`, from a terminal with no `cca use`."""
+    route = route_for(here) if here else None
+    return (route["account"], route_why(route)) if route else (DEFAULT, "no folder mapping here")
+
+
+# ------------------------------------------------------------- sign-in info
+
+def login_info(acct):
+    """What's saved on disk about the account's sign-in. Never returns secrets."""
+    info = {"signed_in": False, "expires": None, "email": None, "org": None, "plan": None}
+    creds = try_json(acct.claude / ".credentials.json", {})
+    o = creds.get("claudeAiOauth") if isinstance(creds, dict) else None
+    if isinstance(o, dict) and (o.get("refreshToken") or o.get("accessToken")):
+        info["signed_in"] = True
+        v = o.get("refreshTokenExpiresAt" if o.get("refreshToken") else "expiresAt")
+        if isinstance(v, (int, float)) and v > 0:
+            info["expires"] = v / 1000.0
+        info["plan"] = o.get("subscriptionType")
+    g = try_json(acct.global_json, {})
+    oa = g.get("oauthAccount") if isinstance(g, dict) else None
+    if isinstance(oa, dict):
+        info["email"] = oa.get("emailAddress")
+        info["org"] = oa.get("organizationName")
+    if not info["email"] and not acct.is_default:
+        info["email"] = acct.meta().get("email")
+    return info
+
+
+def token_info(acct):
+    if acct.is_default or not acct.token_file.is_file():
+        return None
+    t = acct.meta().get("token")
+    t = t if isinstance(t, dict) else {}
+    return {"created": t.get("created"), "expires": t.get("expires"),
+            "verified": t.get("verified"), "valid_for": t.get("valid_for")}
+
+
+def read_token(acct):
+    return "".join(acct.token_file.read_text(encoding="utf-8").split())
+
+
+def login_usable(li):
+    return li["signed_in"] and (li["expires"] is None or li["expires"] > time.time() + LOGIN_MARGIN)
+
+
+def token_usable(ti):
+    return ti is not None and (not ti["expires"] or ti["expires"] > time.time() + 60)
+
+
+def choose_auth(acct, force=None):
+    """'login' (the normal sign-in) while it lasts, else the 1-year token."""
+    li, ti = login_info(acct), token_info(acct)
+    if force == "token":
+        if not ti:
+            die(f"'{acct.name}' has no 1-year token. Make one with: cca token {acct.name}")
+        if not token_usable(ti):
+            die(f"'{acct.name}''s 1-year token ended {short_date(ti['expires'])}. Make a new one: cca token {acct.name}")
+        return "token", li, ti
+    if force == "login" or login_usable(li):
+        return "login", li, ti
+    if token_usable(ti):
+        return "token", li, ti
+    tail = "  (Or use your default account here: command claude)"
+    if li["signed_in"]:
+        why = (f"'{acct.name}''s sign-in ended {short_date(li['expires'])}"
+               + (f" and its 1-year token ended {short_date(ti['expires'])}" if ti else ""))
+        raise NeedsSignIn(f"{why}. Renew it with: cca login {acct.name}{tail}", why)
+    why = f"'{acct.name}' isn't signed in"
+    raise NeedsSignIn(f"{why}. Sign in with: cca login {acct.name}{tail}", why)
+
+
+# -------------------------------------------------------------- plan usage
+
+# Your status line saves the plan limits Claude Code shows it (5-hour and
+# weekly) to $XDG_CACHE_HOME/summit/claude-usage.json, and cca's status-line
+# wrapper points XDG_CACHE_HOME at each account's own folder. So each account
+# has the figures its own sessions last saw. Nothing is fetched.
+WINDOWS = (("five_hour", "5h", "5-hour"), ("seven_day", "week", "weekly"))
+
+
+def usage_file(acct):
+    if acct.is_default:
+        return Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "summit" / "claude-usage.json"
+    return acct.dir / "cache" / "summit" / "claude-usage.json"
+
+
+def status_usage(acct):
+    """The limits in the last update Claude Code sent the account's status line
+    (cca's wrapper keeps it), in the shape usage_file has. For anyone whose
+    own status line doesn't save them."""
+    if acct.is_default:
+        return None
+    f = acct.dir / "cache" / "cca" / "status.json"
+    d = try_json(f, None)
+    rl = d.get("rate_limits") if isinstance(d, dict) else None
+    if not isinstance(rl, dict):
+        return None
+    out = {"updated": int(f.stat().st_mtime)}
+    for key, _short, _long in WINDOWS:
+        w = rl.get(key)
+        ok = isinstance(w, dict) and isinstance(w.get("used_percentage"), (int, float))
+        out[key] = {"used": int(w["used_percentage"]), "resets_at": w.get("resets_at") or 0} if ok else None
+    return out
+
+
+def plan_usage(acct, now=None):
+    """{"updated": ts, "five_hour": w, "seven_day": w} as the account's status
+    line last saw it, or None. A window is None when the plan has no such limit
+    (or nothing was seen), else {"left": percent, "resets": ts or None}."""
+    now = time.time() if now is None else now
+    d = try_json(usage_file(acct), None)
+    if not isinstance(d, dict):
+        d = status_usage(acct)
+    if not isinstance(d, dict):
+        return None
+    ended = d.get("ended") if isinstance(d.get("ended"), dict) else {}
+    updated = d.get("updated")
+    out = {"updated": updated if isinstance(updated, (int, float)) and updated > 0 else None}
+    seen = False
+    for key, _short, _long in WINDOWS:
+        w, gone = d.get(key), ended.get(key)
+        if isinstance(w, dict) and isinstance(w.get("used"), (int, float)) and w["used"] >= 0:
+            resets = w.get("resets_at")
+            resets = resets if isinstance(resets, (int, float)) and resets > 0 else None
+            if resets and resets <= now:   # the window has reset since
+                out[key] = {"left": 100, "resets": None}
+            else:
+                out[key] = {"left": max(0, min(100, 100 - int(w["used"]))), "resets": resets}
+            seen = True
+        elif w is None and isinstance(gone, (int, float)) and 0 < gone <= now:
+            out[key] = {"left": 100, "resets": None}   # ended, and no reply since
+            seen = True
+        else:
+            out[key] = None   # this plan has no such limit
+    return out if seen else None
+
+
+def usage_color(left):
+    return "32" if left >= 50 else "33" if left >= 20 else "31"
+
+
+def ago(ts, now=None):
+    s = (time.time() if now is None else now) - ts
+    if s < 120:
+        return "just now"
+    if s < 3600:
+        return f"{int(s // 60)} min ago"
+    if s < 2 * DAY:
+        return f"{int(s // 3600)} h ago"
+    return f"{int(s // DAY)} days ago"
+
+
+def at_time(ts):
+    t, now = time.localtime(ts), time.localtime()
+    if t.tm_yday == now.tm_yday and t.tm_year == now.tm_year:
+        return time.strftime("%H:%M", t)
+    if ts - time.time() < 6 * DAY:
+        return time.strftime("%a %H:%M", t)
+    return short_date(ts)
+
+
+def usage_segments(u, age_after=15 * 60):
+    """('5h ', dim), ('91%', green), (' · week ', dim), ('5%', red), (' left', dim)...
+    for the picker and `cca ls`; an age is added when the figures are older than
+    `age_after` seconds."""
+    if not u:
+        return [("limits not seen yet", "2")]
+    segs = []
+    for key, short, _long in WINDOWS:
+        w = u.get(key)
+        if w:
+            segs += [((" · " if segs else "") + short + " ", "2"), (f"{w['left']}%", usage_color(w["left"]))]
+    segs.append((" left", "2"))
+    if u.get("updated") and time.time() - u["updated"] > age_after:
+        segs.append((f" ({ago(u['updated'])})", "2"))
+    return segs
+
+
+def usage_text(u, age_after=15 * 60):
+    return "".join(t for t, _ in usage_segments(u, age_after))
+
+
+def usage_details(u):
+    """One line for the picker's details and /accounts."""
+    if not u:
+        return "limits: not seen yet (they show after this account's next reply in Claude Code)"
+    parts = []
+    for key, _short, long in WINDOWS:
+        w = u.get(key)
+        if w:
+            parts.append(f"{long} {w['left']}% left" + (f" (resets {at_time(w['resets'])})" if w["resets"] else ""))
+    return "limits: " + " · ".join(parts) + (f" · as of {ago(u['updated'])}" if u.get("updated") else "")
+
+
+def usage_rank(u):
+    """Most limit left first; unknown after known."""
+    if not u:
+        return -1
+    lefts = [u[k]["left"] for k, _s, _l in WINDOWS if u.get(k)]
+    return min(lefts) if lefts else -1
+
+
+# -------------------------------------------------------------- environment
+
+def scrubbed(env, names):
+    env = dict(env)
+    for k in names:
+        env.pop(k, None)
+    return env
+
+
+def with_session_extras(env):
+    """What every session cca starts gets: the terminal shell waiting for it
+    (so /account-switch can reopen the conversation there) and cca's /account
+    commands (the mod in ~/.claude-accounts/mod)."""
+    shell = os.environ.get("CCA_SHELL") or ""
+    if shell.isdigit():
+        env["CCA_SHELL"] = shell
+    mod = str(CCA_HOME / "mod")
+    if (CCA_HOME / "mod" / ".claude-plugin" / "plugin.json").is_file():
+        dirs = [d for d in (env.get("CLAUDE_CODE_PLUGIN_DIRS") or "").split(os.pathsep) if d]
+        if mod not in dirs:
+            env["CLAUDE_CODE_PLUGIN_DIRS"] = os.pathsep.join(dirs + [mod])
+    return env
+
+
+def account_env(acct, mode="login", token=None):
+    env = scrubbed(os.environ, AUTH_VARS + SESSION_VARS + CCA_VARS)
+    env["CLAUDE_CONFIG_DIR"] = str(acct.claude)
+    env["CCA_ACCOUNT"] = acct.name
+    env["CCA_ACCOUNT_DIR"] = str(acct.dir)
+    env["BROWSER"] = str(CCA_HOME / "bin" / "browser")
+    if mode == "token":
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    return with_session_extras(env)
+
+
+def default_env():
+    env = dict(os.environ)
+    inside_account = bool(env.get("CCA_ACCOUNT"))
+    env = scrubbed(env, ("CLAUDE_CONFIG_DIR",) + CCA_VARS)
+    if inside_account:  # started from an account's session: start clean
+        env = scrubbed(env, AUTH_VARS + SESSION_VARS)
+    if env.get("BROWSER") == str(CCA_HOME / "bin" / "browser"):
+        env.pop("BROWSER")
+    return with_session_extras(env)
+
+
+def claude_bin():
+    p = os.environ.get("CCA_CLAUDE_BIN") or shutil.which("claude")
+    if not p:
+        die("Can't find the `claude` command on your PATH.")
+    if os.path.realpath(p) == os.path.realpath(__file__):
+        die("`claude` on your PATH is cca itself. Point CCA_CLAUDE_BIN at the real Claude Code.")
+    return p
+
+
+def exec_claude(args, env):
+    binary = claude_bin()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(binary, ["claude", *args], env)
+
+
+# ------------------------------------------------------- helper scripts
+
+BROWSER_SH = r"""#!/usr/bin/env bash
+# Installed by cca (Claude accounts); rewritten on every launch.
+# Claude Code runs this as $BROWSER in an account's sessions. Claude and
+# Anthropic pages (sign-in, usage, settings) open in that account's own browser
+# profile, which remembers the account's claude.ai sign-in. Every other link
+# opens in your normal browser.
+url=${1-}
+acct_dir=${CCA_ACCOUNT_DIR-}
+if [ -z "$acct_dir" ] && [ -n "${CLAUDE_CONFIG_DIR-}" ]; then acct_dir=$(dirname -- "$CLAUDE_CONFIG_DIR"); fi
+host=$(printf '%s' "$url" | sed -nE 's#^[Hh][Tt][Tt][Pp][Ss]?://([^/:?#@]+).*#\1#p' | tr 'A-Z' 'a-z')
+own=${CCA_FORCE_PROFILE-}
+case "$host" in
+  claude.ai|*.claude.ai|claude.com|*.claude.com|anthropic.com|*.anthropic.com) own=1 ;;
+esac
+if [ -n "$own" ] && [ -n "$acct_dir" ] && [ -d "$acct_dir" ]; then
+  for b in ${CCA_CHROME:-google-chrome google-chrome-stable chromium chromium-browser brave-browser}; do
+    if command -v "$b" >/dev/null 2>&1; then
+      setsid -f "$b" --user-data-dir="$acct_dir/browser" --no-first-run --no-default-browser-check "$url" </dev/null >/dev/null 2>&1
+      exit 0
+    fi
+  done
+  if command -v firefox >/dev/null 2>&1; then
+    mkdir -p -- "$acct_dir/browser-firefox"
+    setsid -f firefox --profile "$acct_dir/browser-firefox" "$url" </dev/null >/dev/null 2>&1
+    exit 0
+  fi
+  echo "cca: no Chrome, Chromium, Brave or Firefox found. Open this link yourself: $url" >&2
+  exit 1
+fi
+unset BROWSER
+exec xdg-open "$url"
+"""
+
+STATUSLINE_SH = r"""#!/usr/bin/env bash
+# Installed by cca (Claude accounts); rewritten on every launch.
+# In an account's sessions Claude Code runs your normal status line through
+# this. It puts the account name in front, and it points XDG_CACHE_HOME at the
+# account's own folder, so anything your status line saves (such as plan usage
+# for the Summit desktop card) stays separate from your default account's.
+# It also keeps the last update Claude Code sent (cache/cca/status.json, only
+# this computer reads it), which is where cca's "limits left" come from.
+acct_dir=${CCA_ACCOUNT_DIR-}
+if [ -z "$acct_dir" ] && [ -n "${CLAUDE_CONFIG_DIR-}" ]; then acct_dir=$(dirname -- "$CLAUDE_CONFIG_DIR"); fi
+name=${CCA_ACCOUNT:-${acct_dir##*/}}
+label=$(printf '\033[1;38;2;185;163;245m◆ %s\033[0m' "$name")
+cmd=
+if [ -n "$acct_dir" ] && [ -r "$acct_dir/statusline.cmd" ]; then cmd=$(cat -- "$acct_dir/statusline.cmd"); fi
+input=$(cat)
+# only updates that carry the plan limits, so one without them keeps the last figures
+if [ -n "$acct_dir" ] && [[ $input == *'"rate_limits"'* ]] && mkdir -p -- "$acct_dir/cache/cca" 2>/dev/null; then
+  ( umask 077; printf '%s' "$input" > "$acct_dir/cache/cca/.status.$$" &&
+    mv -f -- "$acct_dir/cache/cca/.status.$$" "$acct_dir/cache/cca/status.json" ) 2>/dev/null
+fi
+if [ -z "$cmd" ]; then printf '%s\n' "$label"; exit 0; fi
+mkdir -p -- "$acct_dir/cache" 2>/dev/null
+out=$(printf '%s' "$input" | XDG_CACHE_HOME="$acct_dir/cache" bash -c "$cmd"); rc=$?
+if [ -z "$out" ]; then printf '%s\n' "$label"; exit "$rc"; fi
+first=${out%%$'\n'*}
+printf '%s\033[38;2;92;103;115m │ \033[0m%s%s\n' "$label" "$first" "${out:${#first}}"
+exit "$rc"
+"""
+
+ZSH_SNIPPET = r"""# Installed by cca (Claude accounts) and rewritten when cca runs, so edits here
+# are lost. Turn it off with `cca setup-shell --remove`.
+#   claude            the account for this folder (cca map) or this terminal (cca use);
+#                     everywhere else your default account, unchanged
+#   claude @acme …    acme for this one session        claude @   pick one
+#   command claude    skips cca entirely
+claude() {
+  if ! (( ${+commands[cca]} )) || [[ ${1-} != @* && -n ${CLAUDE_CONFIG_DIR-} ]]; then
+    command claude "$@"
+  elif [[ -n ${CLAUDECODE-} ]]; then
+    command cca run --auto -- "$@"     # inside a Claude session: it stays on that session's account
+  else
+    CCA_USE=${CCA_USE-} CCA_SHELL=$$ command cca run --auto -- "$@"
+    _cca_after $?
+  fi
+}
+
+# After a session ends. /account-switch (and /account-login, /account-add)
+# leave a note in ~/.claude-accounts/run, and the conversation carries on here
+# on the other account. /account-use leaves this terminal's new choice.
+_cca_after() {
+  local rc=$1 n=0 run=${CCA_HOME:-$HOME/.claude-accounts}/run v
+  while [[ -f $run/$$.json ]] && (( n++ < 20 )); do
+    CCA_USE=${CCA_USE-} CCA_SHELL=$$ command cca carry-on $$
+    rc=$?
+  done
+  if [[ -f $run/$$.use ]]; then
+    v=$(<$run/$$.use)
+    command rm -f -- $run/$$.use
+    case $v in
+      --off) unset CCA_USE ;;
+      ?*) CCA_USE=$v ;;
+    esac
+  fi
+  return $rc
+}
+
+# `cca use acme` keeps this terminal's choice in a shell variable. It's never
+# exported, so nothing started from this terminal inherits it.
+cca() {
+  if [[ -n ${CLAUDECODE-} ]]; then
+    command cca "$@"                   # inside a Claude session: cca reads that session's variables
+  elif [[ ${1-} == use ]]; then
+    case ${2-} in
+      --off|off)
+        unset CCA_USE
+        print -ru2 -- "This terminal follows folder mappings again (cca ls shows them)." ;;
+      '')
+        local pick
+        pick=$(CCA_USE=${CCA_USE-} command cca use --pick) || return
+        [[ -n $pick ]] && CCA_USE=$pick ;;
+      -*)
+        command cca "$@" ;;
+      *)
+        CCA_USE=${CCA_USE-} command cca use --check "$2" && CCA_USE=$2 ;;
+    esac
+  else
+    CCA_USE=${CCA_USE-} CCA_SHELL=$$ command cca "$@"
+    _cca_after $?
+  fi
+}
+
+_cca_names() {
+  emulate -L zsh
+  reply=(default ${CCA_HOME:-$HOME/.claude-accounts}/accounts/*(N/:t))
+}
+
+_cca() {
+  local -a reply names cmds
+  _cca_names
+  names=($reply)
+  if (( CURRENT == 2 )); then
+    cmds=(
+      'use:choose the account for this terminal'
+      'ls:accounts, limits left, when sign-ins and tokens end'
+      'which:which account plain claude uses here, and why'
+      'map:always use an account in a folder'
+      'unmap:remove a folder mapping'
+      'global:the account for every folder without a mapping'
+      'add:add an account'
+      'login:renew an account'\''s sign-in'
+      'token:make a new 1-year token'
+      'browser:open claude.ai in an account'\''s own browser'
+      'doctor:check every account'
+      'rm:delete an account'
+      'reset-settings:drop settings an account changed for itself'
+      'setup-shell:set up plain claude, @name and cca use'
+      'help:show help'
+    )
+    _describe -t commands 'cca command' cmds
+    compadd -J accounts -X account -a names
+    return
+  fi
+  case ${words[2]} in
+    run|login|token|browser|rm|remove|reset-settings)
+      (( CURRENT == 3 )) && compadd -a names ;;
+    use|global)
+      (( CURRENT == 3 )) && { compadd -a names; compadd -- --off } ;;
+    map)
+      if (( CURRENT == 3 )); then compadd -a names; else _files -/; fi ;;
+    unmap|which)
+      _files -/ ;;
+    *)
+      _default ;;
+  esac
+}
+
+_cca_claude() {
+  if (( CURRENT == 2 )) && [[ $PREFIX == @* ]]; then
+    local -a reply names
+    _cca_names
+    names=($reply)
+    compadd -P @ -a names
+  else
+    _default
+  fi
+}
+
+if (( ${+functions[compdef]} )); then
+  compdef _cca cca
+  (( ${+_comps[claude]} )) || compdef _cca_claude claude
+fi
+"""
+
+BASH_SNIPPET = r"""# Installed by cca (Claude accounts) and rewritten when cca runs.
+# Plain `claude` uses the account for this folder or this terminal (cca use);
+# `claude @acme` uses acme once; `command claude` skips cca.
+claude() {
+  if ! type -P cca >/dev/null || [[ ${1-} != @* && -n ${CLAUDE_CONFIG_DIR-} ]]; then
+    command claude "$@"
+  elif [[ -n ${CLAUDECODE-} ]]; then
+    command cca run --auto -- "$@"
+  else
+    CCA_USE=${CCA_USE-} CCA_SHELL=$$ command cca run --auto -- "$@"
+    _cca_after $?
+  fi
+}
+
+# After a session: /account-switch and friends carry the conversation on here;
+# /account-use leaves this terminal's new choice.
+_cca_after() {
+  local rc=$1 n=0 run=${CCA_HOME:-$HOME/.claude-accounts}/run v
+  while [[ -f $run/$$.json ]] && (( n++ < 20 )); do
+    CCA_USE=${CCA_USE-} CCA_SHELL=$$ command cca carry-on $$
+    rc=$?
+  done
+  if [[ -f $run/$$.use ]]; then
+    v=$(<"$run/$$.use")
+    command rm -f -- "$run/$$.use"
+    case $v in
+      --off) unset CCA_USE ;;
+      ?*) CCA_USE=$v ;;
+    esac
+  fi
+  return $rc
+}
+
+cca() {
+  if [[ -n ${CLAUDECODE-} ]]; then
+    command cca "$@"
+  elif [[ ${1-} == use ]]; then
+    case ${2-} in
+      --off|off)
+        unset CCA_USE
+        echo "This terminal follows folder mappings again (cca ls shows them)." >&2 ;;
+      '')
+        local pick
+        pick=$(CCA_USE=${CCA_USE-} command cca use --pick) || return
+        [[ -n $pick ]] && CCA_USE=$pick ;;
+      -*)
+        command cca "$@" ;;
+      *)
+        CCA_USE=${CCA_USE-} command cca use --check "$2" && CCA_USE=$2 ;;
+    esac
+  else
+    CCA_USE=${CCA_USE-} CCA_SHELL=$$ command cca "$@"
+    _cca_after $?
+  fi
+}
+"""
+
+
+# The slash commands inside Claude. Two doors to the same `cca slash`:
+#   - cca's mod (~/.claude-accounts/mod), which cca loads into every session it
+#     starts. It answers on this computer with no model turn, so the commands
+#     work even when the account is at its limit, and it can show a choice.
+#   - command files in ~/.claude/commands (`cca setup-shell` adds them), for
+#     sessions without the mod: a client's organisation may turn mods off. They
+#     run `cca slash` through `!` and Claude shows what it printed.
+# When both are there, the mod answers and the file never runs.
+SLASH_COMMANDS = (
+    ("accounts", "📋 Your Claude accounts: limits left, sign-ins, which one this project uses (cca)", ""),
+    ("account-switch", "🔀 Carry this conversation on to another Claude account (cca)", "[account]"),
+    ("account-map", "📌 Always use an account in this project, or --off (cca map)", "[account | --off]"),
+    ("account-global", "🌐 The account for every project without a mapping of its own (cca global)",
+     "[account | --off]"),
+    ("account-use", "🖥️ This terminal's account for the sessions after this one (cca use)", "[account | --off]"),
+    ("account-login", "🔑 Renew an account's sign-in in its own browser, then carry on (cca login)", "[account]"),
+    ("account-rename", "✏️ Rename an account (cca rename)", "<account> <new name>"),
+    ("account-add", "➕ Add a Claude account, then carry on with this conversation (cca add)", "<name> [email]"),
+)
+SLASH_MARK = "<!-- Written by cca, which keeps it up to date. Delete this line to keep your own version. -->"
+PICK_ALL = "--all-accounts"
+
+MOD_TS = r"""// Written by cca (Claude accounts), which rewrites it when cca changes: edits here are lost.
+// The /accounts and /account-* commands, answered on this computer with no model
+// turn, so they work even when an account is at its limit. cca does the work:
+// this file passes the words on, shows a choice when cca asks for one, and
+// prints what cca says.
+import type { Register } from 'claude-code'
+
+const CCA = __CCA__
+const COMMANDS: { name: string; description: string; argumentHint?: string }[] = __COMMANDS__
+
+type Ask = { question: string; header?: string; options: { label: string; value: string }[]; then: string[] }
+
+function askOf(out: string): Ask | undefined {
+  const line = out.trim()
+  if (!line.startsWith('{"ask"')) return undefined
+  try {
+    return (JSON.parse(line) as { ask: Ask }).ask
+  } catch {
+    return undefined
+  }
+}
+
+// The commands this file answers for: cca's own command files (same
+// description) and the ones it registers. A command file of yours that has one
+// of these names stays yours.
+const ours = new Set<string>()
+
+// Account names for the typeahead, with their limits; cca refreshes them.
+type Name = { name: string; description: string }
+let names: Name[] = []
+let current = ''
+let fetched = 0
+let fetching: Promise<void> | undefined
+const TAKES_NAME: Record<string, string[]> = {
+  'account-switch': [], 'account-map': ['--off'], 'account-global': ['--off'],
+  'account-use': ['--off'], 'account-login': [], 'account-rename': [],
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function refresh($: any): Promise<void> {
+  if (fetching) return fetching
+  fetching = (async () => {
+    try {
+      const r = await $.process.run([CCA, 'slash', 'complete'], { env: await $.process.hookEnv(), timeoutMs: 20000 })
+      const d = JSON.parse(r.stdout.trim()) as { current: string; names: Name[] }
+      names = d.names
+      current = d.current
+      fetched = Date.now()
+    } catch {
+      // no suggestions this time
+    } finally {
+      fetching = undefined
+    }
+  })()
+  return fetching
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const have = new Map<string, string>()
+    try {
+      for (const c of await $.command.list()) have.set(c.name, c.description)
+    } catch {}
+    for (const c of COMMANDS) {
+      const theirs = have.get(c.name)
+      if (theirs === undefined) {
+        try {
+          await $.command.register(c)
+          ours.add(c.name)
+        } catch {}
+      } else if (theirs.startsWith(c.description)) {
+        ours.add(c.name)
+      }
+    }
+    void refresh($)
+    return next(e)
+  })
+
+  on('prompt.autocomplete', async ($, e, next) => {
+    const res = await next(e)
+    const m = /^\/(account-[a-z]+)(\s+)?(\S*)$/.exec(e.text.slice(0, e.cursor))
+    if (!m || !(m[1] in TAKES_NAME) || !ours.has(m[1])) return res
+    if (!fetched || Date.now() - fetched > 30000) void refresh($)
+    const cmd = m[1]
+    const pool = names.filter(n => !(cmd === 'account-switch' && n.name === current))
+    const extra = TAKES_NAME[cmd].map(x => ({ name: x, description: 'turn it off' }))
+    let rows: { text: string; label: string; description: string }[]
+    if (!m[2]) {
+      rows = pool.map(n => ({ text: `/${cmd} ${n.name}`, label: `/${cmd} ${n.name}`, description: n.description }))
+    } else {
+      const typed = (m[3] ?? '').toLowerCase()
+      rows = [...pool, ...extra]
+        .filter(n => n.name.startsWith(typed) || (typed.length > 1 && n.name.includes(typed)))
+        .map(n => ({ text: n.name, label: n.name, description: n.description }))
+    }
+    return { suggestions: [...(res?.suggestions ?? []), ...rows] }
+  })
+
+  for (const c of COMMANDS) {
+    on('command.run', { command: c.name }, async ($, e, next) => {
+      if (!ours.has(c.name)) return next(e)
+      const env = { ...(await $.process.hookEnv()), CCA_ASK: '1' }
+      const cwd = await $.session.root()
+      const cca = (argv: string[]) => $.process.run([CCA, ...argv], { env, cwd, timeoutMs: 60000 })
+      let r = await cca(['slash', c.name, '--raw', e.args])
+      for (let i = 0; i < 12; i++) {
+        const ask = askOf(r.stdout)
+        if (!ask) break
+        let answer: string
+        try {
+          answer = await $.ui.ask(ask.question, { options: ask.options.map(o => o.label), header: ask.header })
+        } catch {
+          return { text: 'Left as it was.', isTextDisplayOnly: true }
+        }
+        const picked = ask.options.find(o => o.label === answer)
+        r = await cca([...ask.then, picked ? picked.value : answer.trim()])
+      }
+      void refresh($)
+      const text = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join('\n')
+      return { text: text || `cca stopped (exit ${r.exitCode}).`, isTextDisplayOnly: true }
+    })
+  }
+}
+"""
+
+
+def mod_files():
+    commands = [{"name": n, "description": d, **({"argumentHint": h} if h else {})} for n, d, h in SLASH_COMMANDS]
+    ts = (MOD_TS.replace("__CCA__", json.dumps(os.path.realpath(__file__)))
+          .replace("__COMMANDS__", json.dumps(commands, indent=2)))
+    manifest = {"name": "cca", "version": VERSION,
+                "description": "The /accounts and /account-* commands of cca (Claude accounts)"}
+    return {".claude-plugin/plugin.json": json.dumps(manifest, indent=2) + "\n",
+            "hooks/hooks.json": '{ "modules": ["./register.ts"] }\n',
+            "hooks/register.ts": ts}
+
+
+def slash_md(name, description, hint):
+    lines = ["---", f"description: {json.dumps(description)}"]
+    if hint:
+        lines.append(f"argument-hint: {json.dumps(hint)}")
+    return "\n".join(lines + [
+        "allowed-tools: Bash(cca slash:*)", "disable-model-invocation: true", "---", SLASH_MARK,
+        f"!`cca slash {name} $ARGUMENTS`", "",
+        "Show the user the output above exactly as it is (it's Markdown), and nothing else. Don't run any tools.", ""])
+
+
+def sync_slash_commands(create):
+    """Keep cca's command files in ~/.claude/commands current (every account
+    shares that folder). A file that isn't cca's is never touched."""
+    made, theirs = [], []
+    for name, description, hint in SLASH_COMMANDS:
+        path = DEFAULT_DIR / "commands" / f"{name}.md"
+        try:
+            cur = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            cur = None
+        except (OSError, UnicodeDecodeError):
+            theirs.append(name)
+            continue
+        if cur is None:
+            if create:
+                write_if_changed(path, slash_md(name, description, hint), 0o644)
+                made.append(name)
+        elif SLASH_MARK in cur:
+            write_if_changed(path, slash_md(name, description, hint), 0o644)
+        else:
+            theirs.append(name)
+    return made, theirs
+
+
+def remove_slash_commands():
+    gone = []
+    for name, _d, _h in SLASH_COMMANDS:
+        path = DEFAULT_DIR / "commands" / f"{name}.md"
+        try:
+            if SLASH_MARK in path.read_text(encoding="utf-8"):
+                path.unlink()
+                gone.append(name)
+        except (OSError, UnicodeDecodeError):
+            pass
+    return gone
+
+
+def install_helpers():
+    """The helper scripts, shell snippets and the mod, rewritten when cca changes."""
+    ensure_home()
+    write_if_changed(CCA_HOME / "bin" / "browser", BROWSER_SH, 0o755)
+    write_if_changed(CCA_HOME / "bin" / "statusline", STATUSLINE_SH, 0o755)
+    write_if_changed(CCA_HOME / "shell" / "cca.zsh",
+                     ZSH_SNIPPET.replace("reply=(default ", f"reply=({default_name()} "), 0o644)
+    write_if_changed(CCA_HOME / "shell" / "cca.bash", BASH_SNIPPET, 0o644)
+    for rel, text in mod_files().items():
+        write_if_changed(CCA_HOME / "mod" / rel, text, 0o644)
+    cfg = try_json(CCA_HOME / "config.json", {})
+    if isinstance(cfg, dict) and cfg.get("slash_commands"):
+        sync_slash_commands(create=False)
+
+
+# ------------------------------------------------- sharing with ~/.claude
+
+def _symlink(src, dst):
+    tmp = dst.with_name(f".{dst.name}.cca-link")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    os.symlink(src, tmp)
+    os.replace(tmp, dst)
+
+
+def sync_links(acct):
+    """Point the account's folder at the shared items in ~/.claude."""
+    notes = []
+    for name in SHARED_CONFIG + SHARED_HISTORY:
+        src, dst = DEFAULT_DIR / name, acct.claude / name
+        if name in ENSURE_DIRS and not os.path.lexists(src):
+            src.mkdir(mode=0o700, parents=True, exist_ok=True)
+        src_exists = src.exists()
+        if dst.is_symlink():
+            if not src_exists:
+                dst.unlink()  # dangling: let Claude make it, and share it next launch
+            elif os.readlink(dst) != str(src):
+                _symlink(src, dst)
+            continue
+        if os.path.lexists(dst):  # a real file or folder a session made
+            if not src_exists:
+                os.rename(dst, src)
+                _symlink(src, dst)
+                notes.append(f"moved '{acct.name}''s {name} into {tilde(DEFAULT_DIR)} so every account shares it")
+            elif dst.is_dir() and not any(dst.iterdir()):
+                dst.rmdir()
+                _symlink(src, dst)
+            else:
+                notes.append(f"'{acct.name}' has its own {tilde(dst)}, so it isn't shared with "
+                             f"{tilde(src)}. Merge what you need into {tilde(src)}, delete "
+                             f"{tilde(dst)}, and cca links it again.")
+            continue
+        if src_exists:
+            _symlink(src, dst)
+    return notes
+
+
+def merge_diff(old, new):
+    """A JSON merge patch (RFC 7386) that turns `old` into `new`."""
+    patch = {}
+    for k in old.keys() | new.keys():
+        if k not in new:
+            patch[k] = None
+        elif k not in old:
+            patch[k] = new[k]
+        elif old[k] != new[k]:
+            if isinstance(old[k], dict) and isinstance(new[k], dict):
+                patch[k] = merge_diff(old[k], new[k])
+            else:
+                patch[k] = new[k]
+    return patch
+
+
+def merge_apply(target, patch):
+    out = dict(target) if isinstance(target, dict) else {}
+    for k, v in patch.items():
+        if v is None:
+            out.pop(k, None)
+        elif isinstance(v, dict):
+            out[k] = merge_apply(out.get(k), v)
+        else:
+            out[k] = v
+    return out
+
+
+def desired_settings():
+    """~/.claude/settings.json as an account should see it, plus the default
+    status line command (if any) that the wrapper should run."""
+    src_path = DEFAULT_DIR / "settings.json"
+    try:
+        src = read_json(src_path, {})
+    except ValueError:
+        die(f"{tilde(src_path)} isn't valid JSON, so cca can't pass your settings on. Fix it and try again.")
+    if not isinstance(src, dict):
+        src = {}
+    s = json.loads(json.dumps(src))
+    wrapper = shlex.quote(str(CCA_HOME / "bin" / "statusline"))
+    sl, cmd = s.get("statusLine"), ""
+    if (isinstance(sl, dict) and sl.get("type", "command") == "command"
+            and isinstance(sl.get("command"), str) and sl["command"].strip()):
+        cmd = sl["command"]
+        s["statusLine"] = {**sl, "command": wrapper}
+    elif sl is None:
+        s["statusLine"] = {"type": "command", "command": wrapper, "padding": 0}
+    return s, cmd
+
+
+def account_settings_diff(acct):
+    """Settings an account's sessions changed for themselves (a merge patch)."""
+    cur = try_json(acct.claude / "settings.json", None)
+    base = try_json(acct.base_file, None)
+    if isinstance(cur, dict) and isinstance(base, dict):
+        return merge_diff(base, cur)
+    return {}
+
+
+def sync_settings(acct, reset=False):
+    """Give the account a real settings.json: yours, plus whatever the
+    account's own sessions changed (kept across updates of yours)."""
+    desired, sl_cmd = desired_settings()
+    write_if_changed(acct.statusline_file, sl_cmd)
+    cur_path = acct.claude / "settings.json"
+    if cur_path.is_symlink():
+        cur_path.unlink()
+    try:
+        cur = read_json(cur_path, None)
+    except ValueError:
+        warn(f"{tilde(cur_path)} isn't valid JSON right now, so cca left it alone.")
+        return {}
+    base = try_json(acct.base_file, None)
+    carried = {}
+    if cur is None or reset or not isinstance(cur, dict):
+        new = desired
+    elif not isinstance(base, dict):
+        new = cur  # no record of what cca wrote last: keep the account's file as it is
+    elif base == desired:
+        return {}  # nothing new in yours
+    else:
+        carried = merge_diff(base, cur)
+        new = merge_apply(desired, carried)
+    if new != cur:
+        write_json(cur_path, new)
+    write_json(acct.base_file, desired)
+    return carried
+
+
+def seed_global_json(acct):
+    """Start the account's .claude.json from yours, minus anything tied to an
+    account or organisation. Only done once."""
+    dst = acct.global_json
+    if dst.exists():
+        return
+    src = try_json(DEFAULT_JSON, {})
+    src = src if isinstance(src, dict) else {}
+    out = {k: src[k] for k in SEED_KEYS if k in src}
+    projects = {}
+    for path, p in (src.get("projects") or {}).items():
+        if isinstance(p, dict):
+            q = {k: p[k] for k in SEED_PROJECT_KEYS if k in p}
+            if q:
+                projects[path] = q
+    if projects:
+        out["projects"] = projects
+    out.setdefault("hasCompletedOnboarding", True)
+    write_json(dst, out)
+
+
+def seed_browser_profile(acct):
+    """New profiles reopen their tabs on start, so the claude.ai sign-in
+    survives a restart even if it's a session cookie."""
+    prefs = acct.browser_dir / "Default" / "Preferences"
+    if acct.browser_dir.exists():
+        return
+    write_json(prefs, {"session": {"restore_on_startup": 1},
+                       "profile": {"name": f"cca: {acct.name}"},
+                       "browser": {"has_seen_welcome_page": True}})
+
+
+def prepare(acct):
+    """Make the account's folder match your current setup. Cheap; runs on every launch."""
+    install_helpers()
+    acct.claude.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with locked(acct.dir / ".lock"):
+        notes = sync_links(acct)
+        carried = sync_settings(acct)
+        seed_global_json(acct)
+    return notes, carried
+
+
+# ------------------------------------------------------------- processes
+
+def _proc_pids():
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            yield p
+
+
+def count_sessions(raw=False):
+    """Running `claude` processes per config folder. A session started before
+    its account was renamed counts for the new name, unless `raw`."""
+    counts = {}
+    for p in _proc_pids():
+        try:
+            with open(f"/proc/{p}/comm", "rb") as f:
+                if f.read().strip() != b"claude":
+                    continue
+            with open(f"/proc/{p}/environ", "rb") as f:
+                env = f.read().split(b"\0")
+        except OSError:
+            continue
+        cfg = str(DEFAULT_DIR)
+        for kv in env:
+            if kv.startswith(b"CLAUDE_CONFIG_DIR=") and len(kv) > 18:
+                cfg = kv[18:].decode(errors="replace")
+                break
+        if not raw:
+            acct_dir = Path(cfg).parent
+            if acct_dir.parent == CCA_HOME / "accounts" and acct_dir.is_symlink():
+                cfg = str(acct_dir.parent / os.readlink(acct_dir) / "claude")
+        counts[cfg] = counts.get(cfg, 0) + 1
+    return counts
+
+
+def _holds_files_in(pid, folder):
+    prefix = os.path.realpath(folder) + "/"
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return False
+    for fd in fds:
+        try:
+            if os.readlink(f"/proc/{pid}/fd/{fd}").startswith(prefix):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def browser_pids(acct):
+    """The account's browser (its main process, not the helpers)."""
+    pids = []
+    # Chrome, Chromium and Brave clear their command line, so they're found by
+    # the profile's SingletonLock ("<host>-<pid>"). A stale lock's pid can
+    # belong to another program by now, so the process must also have files
+    # open in the profile.
+    try:
+        pid = int(os.readlink(acct.browser_dir / "SingletonLock").rsplit("-", 1)[1])
+        if _holds_files_in(pid, acct.browser_dir):
+            pids.append(pid)
+    except (OSError, ValueError, IndexError):
+        pass
+    # Browsers that keep their command line (Firefox, older builds).
+    want = f"--user-data-dir={acct.browser_dir}".encode()
+    firefox = str(acct.dir / "browser-firefox").encode()
+    for p in _proc_pids():
+        if int(p) in pids:
+            continue
+        try:
+            with open(f"/proc/{p}/cmdline", "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            continue
+        if want in args and not any(a.startswith(b"--type=") for a in args):
+            pids.append(int(p))
+        elif firefox in args and b"--profile" in args:
+            pids.append(int(p))
+    return pids
+
+
+def close_browser(acct, was_running):
+    """Close the account's browser if this command opened it. Chrome shuts down
+    cleanly on SIGTERM and keeps its cookies."""
+    if was_running:
+        return
+    pids = browser_pids(acct)
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.time() + 15
+    while time.time() < deadline and browser_pids(acct):
+        time.sleep(0.25)
+    if browser_pids(acct):
+        say(dim(f"{acct.name}'s browser window is still open. Close it when you're done."))
+    else:
+        say(dim(f"Closed {acct.name}'s browser window. Its claude.ai sign-in stays in that profile."))
+
+
+# --------------------------------------------- reading a terminal UI
+
+class Screen:
+    """A small VT100-style screen, enough to read what a terminal UI left on
+    screen. Claude's UI redraws only the cells that change between frames,
+    so its raw output can't be read as plain text."""
+
+    MAX_HISTORY = 5000
+
+    def __init__(self, cols, rows):
+        self.cols, self.rows = max(20, int(cols or 80)), max(5, int(rows or 24))
+        self.grid = self._blank()
+        self.r = self.c = 0
+        self.top, self.bottom = 0, self.rows - 1
+        self.saved = (0, 0)
+        self.wrap_pending = False
+        self.state, self.buf = "text", ""
+        self.alt_saved = None
+        self.history = []     # lines scrolled off the top
+        self.snapshots = []   # whole screens wiped by a clear or by leaving the alternate screen
+
+    def _blank(self):
+        return [[" "] * self.cols for _ in range(self.rows)]
+
+    def resize(self, cols, rows):
+        cols, rows = max(20, int(cols)), max(5, int(rows))
+        grid = [row[:cols] + [" "] * max(0, cols - len(row)) for row in self.grid]
+        if rows < len(grid):
+            cut = len(grid) - rows
+            self.history.extend(grid[:cut])
+            grid = grid[cut:]
+            self.r = max(0, self.r - cut)
+        while len(grid) < rows:
+            grid.append([" "] * cols)
+        self.grid, self.cols, self.rows = grid, cols, rows
+        self.top, self.bottom = 0, rows - 1
+        self.r, self.c = min(self.r, rows - 1), min(self.c, cols - 1)
+        self.wrap_pending = False
+
+    def feed(self, text):
+        for ch in text:
+            self._step(ch)
+
+    def _step(self, ch):
+        st = self.state
+        if st == "text":
+            if ch == "\x1b":
+                self.state = "esc"
+            elif ch < " " or ch == "\x7f":
+                self._control(ch)
+            elif "\x80" <= ch <= "\x9f":
+                pass
+            else:
+                self._put(ch)
+        elif st == "esc":
+            self.state = "text"
+            if ch == "[":
+                self.state, self.buf = "csi", ""
+            elif ch == "]":
+                self.state = "osc"
+            elif ch in "PX^_":
+                self.state = "string"
+            elif ch in "()*+-./#%":
+                self.state = "charset"
+            elif ch == "7":
+                self.saved = (self.r, self.c)
+            elif ch == "8":
+                self.r, self.c = self.saved
+                self.wrap_pending = False
+            elif ch == "D":
+                self._index()
+            elif ch == "E":
+                self.c = 0
+                self._index()
+            elif ch == "M":
+                self._reverse_index()
+            elif ch == "c":
+                self._snapshot()
+                self.grid = self._blank()
+                self.r = self.c = 0
+                self.top, self.bottom = 0, self.rows - 1
+        elif st == "charset":
+            self.state = "text"
+        elif st == "csi":
+            if "\x40" <= ch <= "\x7e":
+                self.state = "text"
+                self._csi(self.buf, ch)
+            elif len(self.buf) < 64:
+                self.buf += ch
+            else:
+                self.state = "text"
+        elif st in ("osc", "string"):
+            if ch == "\x07":
+                self.state = "text"
+            elif ch == "\x1b":
+                self.state = st + "-esc"
+        elif st in ("osc-esc", "string-esc"):
+            self.state = "text"
+            if ch != "\\":
+                self._step("\x1b")
+                self._step(ch)
+
+    def _control(self, ch):
+        if ch == "\r":
+            self.c = 0
+            self.wrap_pending = False
+        elif ch in "\n\x0b\x0c":
+            self._index()
+        elif ch == "\b":
+            self.c = max(0, self.c - 1)
+            self.wrap_pending = False
+        elif ch == "\t":
+            self.c = min(self.cols - 1, (self.c // 8 + 1) * 8)
+
+    def _put(self, ch):
+        if unicodedata.combining(ch):
+            return
+        width = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if self.wrap_pending or self.c + width > self.cols:
+            self.c = 0
+            self._index()
+        row = self.grid[self.r]
+        row[self.c] = ch
+        if width == 2 and self.c + 1 < self.cols:
+            row[self.c + 1] = ""
+        self.c += width
+        if self.c >= self.cols:
+            self.c = self.cols - 1
+            self.wrap_pending = True
+
+    def _index(self):
+        self.wrap_pending = False
+        if self.r == self.bottom:
+            self._scroll_up(1)
+        elif self.r < self.rows - 1:
+            self.r += 1
+
+    def _reverse_index(self):
+        self.wrap_pending = False
+        if self.r == self.top:
+            self._scroll_down(1)
+        elif self.r > 0:
+            self.r -= 1
+
+    def _scroll_up(self, n):
+        for _ in range(max(1, n)):
+            line = self.grid.pop(self.top)
+            if self.top == 0 and self.alt_saved is None:
+                self.history.append(line)
+                if len(self.history) > self.MAX_HISTORY:
+                    del self.history[0]
+            self.grid.insert(self.bottom, [" "] * self.cols)
+
+    def _scroll_down(self, n):
+        for _ in range(max(1, n)):
+            self.grid.pop(self.bottom)
+            self.grid.insert(self.top, [" "] * self.cols)
+
+    def _csi(self, body, final):
+        private = ""
+        if body[:1] in ("?", "<", ">", "="):
+            private, body = body[0], body[1:]
+        if body and body[-1] in " !\"#$%&'()*+,-./":
+            return  # has intermediate bytes: nothing that draws or moves
+        params = []
+        for part in body.split(";") if body else []:
+            part = part.split(":")[0]
+            params.append(int(part) if part.isdigit() else 0)
+
+        def arg(i, default=1):
+            v = params[i] if i < len(params) else 0
+            return v or default
+
+        if private == "?":
+            if final in "hl" and any(p in (47, 1047, 1049) for p in params):
+                self._alternate(final == "h")
+            return
+        if private:
+            return
+        last_r, last_c = self.rows - 1, self.cols - 1
+        if final in "ABCDEFGHfd`ae":
+            self.wrap_pending = False
+        if final == "A":
+            self.r = max(0, self.r - arg(0))
+        elif final in "Be":
+            self.r = min(last_r, self.r + arg(0))
+        elif final in "Ca":
+            self.c = min(last_c, self.c + arg(0))
+        elif final == "D":
+            self.c = max(0, self.c - arg(0))
+        elif final == "E":
+            self.r, self.c = min(last_r, self.r + arg(0)), 0
+        elif final == "F":
+            self.r, self.c = max(0, self.r - arg(0)), 0
+        elif final in "G`":
+            self.c = min(last_c, arg(0) - 1)
+        elif final in "Hf":
+            self.r, self.c = min(last_r, arg(0) - 1), min(last_c, arg(1) - 1)
+        elif final == "d":
+            self.r = min(last_r, arg(0) - 1)
+        elif final == "J":
+            self._erase_display(params[0] if params else 0)
+        elif final == "K":
+            self._erase_line(params[0] if params else 0)
+        elif final == "X":
+            row = self.grid[self.r]
+            for i in range(self.c, min(self.cols, self.c + arg(0))):
+                row[i] = " "
+        elif final == "P":
+            row, n = self.grid[self.r], min(arg(0), self.cols - self.c)
+            del row[self.c:self.c + n]
+            row.extend([" "] * n)
+        elif final == "@":
+            row, n = self.grid[self.r], min(arg(0), self.cols - self.c)
+            row[self.c:self.c] = [" "] * n
+            del row[self.cols:]
+        elif final == "L" and self.top <= self.r <= self.bottom:
+            for _ in range(min(arg(0), self.bottom - self.r + 1)):
+                self.grid.pop(self.bottom)
+                self.grid.insert(self.r, [" "] * self.cols)
+        elif final == "M" and self.top <= self.r <= self.bottom:
+            for _ in range(min(arg(0), self.bottom - self.r + 1)):
+                self.grid.pop(self.r)
+                self.grid.insert(self.bottom, [" "] * self.cols)
+        elif final == "S":
+            self._scroll_up(arg(0))
+        elif final == "T":
+            self._scroll_down(arg(0))
+        elif final == "r":
+            top = arg(0) - 1
+            bottom = (params[1] if len(params) > 1 and params[1] else self.rows) - 1
+            if 0 <= top < bottom <= last_r:
+                self.top, self.bottom = top, bottom
+            else:
+                self.top, self.bottom = 0, last_r
+            self.r = self.c = 0
+        elif final == "s":
+            self.saved = (self.r, self.c)
+        elif final == "u":
+            self.r, self.c = self.saved
+
+    def _erase_display(self, mode):
+        if mode in (2, 3):
+            self._snapshot()
+            self.grid = self._blank()
+        elif mode == 0:
+            self._erase_line(0)
+            for i in range(self.r + 1, self.rows):
+                self.grid[i] = [" "] * self.cols
+        elif mode == 1:
+            self._erase_line(1)
+            for i in range(self.r):
+                self.grid[i] = [" "] * self.cols
+
+    def _erase_line(self, mode):
+        row = self.grid[self.r]
+        span = range(self.c, self.cols) if mode == 0 else range(self.c + 1) if mode == 1 else range(self.cols)
+        for i in span:
+            row[i] = " "
+
+    def _alternate(self, on):
+        if on and self.alt_saved is None:
+            self.alt_saved = (self.grid, self.r, self.c)
+            self.grid = self._blank()
+            self.r = self.c = 0
+        elif not on and self.alt_saved is not None:
+            self._snapshot()
+            grid, self.r, self.c = self.alt_saved
+            self.grid = [row[:self.cols] + [" "] * max(0, self.cols - len(row)) for row in grid][:self.rows]
+            while len(self.grid) < self.rows:
+                self.grid.append([" "] * self.cols)
+            self.alt_saved = None
+
+    def _snapshot(self):
+        lines = self.lines()
+        if any(line.strip() for line in lines):
+            self.snapshots.append(lines)
+            del self.snapshots[:-50]
+
+    @staticmethod
+    def _text(rows):
+        return ["".join(row).rstrip() for row in rows]
+
+    def lines(self):
+        return self._text(self.grid)
+
+    def documents(self):
+        """Everything still readable, newest first."""
+        history = self._text(self.history)
+        if self.alt_saved is not None:
+            yield self.lines()
+            yield history + self._text(self.alt_saved[0])
+        else:
+            yield history + self.lines()
+        yield from reversed(self.snapshots)
+
+    def text(self):
+        return "\n".join(next(self.documents()))
+
+
+HEADING_RE = re.compile(r"OAuth token \(valid for ([^)]*)\)")
+END_MARKERS = ("Store this token", "won't be able to see it", "CLAUDE_CODE_OAUTH_TOKEN", "You can revoke")
+
+
+def extract_token(screen):
+    """Read the token `claude setup-token` printed: the text between the
+    'Your OAuth token (valid for …):' line and 'Store this token securely'.
+    Returns (token or None, validity text or None)."""
+    for doc in screen.documents():
+        heads = [i for i, line in enumerate(doc) if HEADING_RE.search(line)]
+        if not heads:
+            continue
+        i = heads[-1]
+        m = HEADING_RE.search(doc[i])
+        parts = [doc[i][m.end():].lstrip(" :")]
+        ended = False
+        for line in doc[i + 1:i + 16]:
+            if any(marker in line for marker in END_MARKERS):
+                ended = True
+                break
+            parts.append(line)
+        candidate = "".join("".join(parts).split())
+        if ended and TOKEN_RE.fullmatch(candidate):
+            return candidate, m.group(1).strip()
+        return None, m.group(1).strip()
+    return None, None
+
+
+def parse_validity(text):
+    """Seconds in '1 year', '365 days', '30d' and so on (a year if unclear)."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(years?|yr|y|months?|mo|weeks?|wk|w|days?|d|hours?|hr|h)\b",
+                  text or "", re.I)
+    if not m:
+        return 365 * DAY
+    n, unit = float(m.group(1)), m.group(2).lower()
+    if unit.startswith("y"):
+        size = 365 * DAY
+    elif unit.startswith("mo"):
+        size = 30 * DAY
+    elif unit.startswith("w"):
+        size = 7 * DAY
+    elif unit.startswith("d"):
+        size = DAY
+    else:
+        size = 3600
+    return int(n * size)
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        try:
+            n = os.write(fd, view)
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            select.select([], [fd], [])
+            continue
+        view = view[n:]
+
+
+def run_tui_capture(argv, env):
+    """Run a terminal UI in a pty you can see and use, and keep a copy of
+    its screen. Returns (exit code, Screen)."""
+    import pty
+    import tty
+
+    in_fd, out_fd = sys.stdin.fileno(), sys.stdout.fileno()
+    if not (_tty(in_fd) and _tty(out_fd)):
+        die("This step needs an interactive terminal.")
+
+    def term_size():
+        try:
+            rows, cols = struct.unpack("HHHH", fcntl.ioctl(out_fd, termios.TIOCGWINSZ, b"\0" * 8))[:2]
+            if rows and cols:
+                return rows, cols
+        except OSError:
+            pass
+        return 30, 100
+
+    rows, cols = term_size()
+    screen = Screen(cols, rows)
+    pid, master = pty.fork()
+    if pid == 0:
+        try:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            os.execvpe(argv[0], argv, env)
+        except BaseException as e:  # noqa: BLE001 - report anything, then leave the child
+            os.write(2, f"cca: couldn't start {argv[0]}: {e}\r\n".encode())
+        finally:
+            os._exit(127)
+
+    def on_winch(_signum, _frame):
+        r, c = term_size()
+        try:
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
+        except OSError:
+            pass
+        screen.resize(c, r)
+
+    old_handler = signal.signal(signal.SIGWINCH, on_winch)
+    old_attr = termios.tcgetattr(in_fd)
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    watch = [master, in_fd]
+    status, drain_until = None, None
+    try:
+        tty.setraw(in_fd)
+        while True:
+            ready, _, _ = select.select(watch, [], [], 0.2)
+            got_output = False
+            if master in ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError as e:
+                    if e.errno not in (errno.EIO, errno.EBADF):
+                        raise
+                    data = b""
+                if not data:
+                    break
+                got_output = True
+                _write_all(out_fd, data)
+                screen.feed(decoder.decode(data))
+            if in_fd in ready:
+                try:
+                    data = os.read(in_fd, 4096)
+                except OSError:
+                    data = b""
+                if data:
+                    _write_all(master, data)
+                else:
+                    watch = [master]
+            if status is None:
+                done, st = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    status, drain_until = st, time.time() + 0.5
+            elif not got_output and time.time() > drain_until:
+                break  # child gone and nothing more to read
+    finally:
+        termios.tcsetattr(in_fd, termios.TCSAFLUSH, old_attr)
+        signal.signal(signal.SIGWINCH, old_handler)
+    if status is None:
+        _, status = os.waitpid(pid, 0)
+    try:
+        os.close(master)
+    except OSError:
+        pass
+    return os.waitstatus_to_exitcode(status), screen
+
+
+# ----------------------------------------------------- sign-in and token
+
+def auth_status(acct):
+    """`claude auth status` for the account (JSON), or None."""
+    try:
+        r = subprocess.run([claude_bin(), "auth", "status", "--json"], env=account_env(acct),
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        data = json.loads(r.stdout)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def identity_problems(acct, signed_email, expected):
+    problems = []
+    if not signed_email:
+        return problems
+    low = signed_email.lower()
+    if expected and low != expected.lower():
+        problems.append(f"That signed in as {signed_email}, not {expected}.")
+    default_email = login_info(Account(DEFAULT))["email"]
+    if default_email and low == default_email.lower():
+        problems.append(f"{signed_email} is your default account (~/.claude), not a separate one.")
+    for other in account_names():
+        if other != acct.name and (Account(other).meta().get("email") or "").lower() == low:
+            problems.append(f"{signed_email} is already the '{other}' account.")
+    return problems
+
+
+def forget_login(acct):
+    """Drop the account's saved sign-in on this machine only. Never calls
+    `claude auth logout`: that revokes on Anthropic's side."""
+    path = acct.claude / ".credentials.json"
+    data = try_json(path, {})
+    if isinstance(data, dict) and "claudeAiOauth" in data:
+        data.pop("claudeAiOauth")
+        if data:
+            write_json(path, data)
+        else:
+            path.unlink()
+    g = try_json(acct.global_json, {})
+    if isinstance(g, dict) and "oauthAccount" in g:
+        g.pop("oauthAccount")
+        write_json(acct.global_json, g)
+
+
+def login_flow(acct, email=None, sso=False):
+    email = email or acct.meta().get("email")
+    say("")
+    say(bold(f"Sign in to '{acct.name}'") + (f" as {email}" if email else ""))
+    say(f"A browser window opens with {acct.name}'s own profile. If claude.ai asks for a")
+    say("code, it's sent to that account's email. This profile remembers the sign-in,")
+    say("so renewing later is usually one click, with no new code.")
+    say("")
+    args = [claude_bin(), "auth", "login", "--sso" if sso else "--claudeai"]
+    if email:
+        args += ["--email", email]
+    subprocess.call(args, env=account_env(acct))
+    st = auth_status(acct)
+    if not st or not st.get("loggedIn"):
+        say(red("Sign-in didn't finish.") + f" Try again with: cca login {acct.name}")
+        return False
+    signed = st.get("email")
+    problems = identity_problems(acct, signed, email)
+    if problems:
+        for p in problems:
+            warn(p)
+        if not confirm(f"Keep this sign-in for '{acct.name}'?", default=False):
+            forget_login(acct)
+            say(f"Removed that sign-in from '{acct.name}'. Run `cca login {acct.name}` and sign in as "
+                f"{email or 'the right account'}.")
+            return False
+    meta = acct.meta()
+    meta.update(email=signed or meta.get("email"), org=st.get("orgName"),
+                plan=st.get("subscriptionType"), signed_in_at=time.time())
+    acct.save_meta(meta)
+    ends = parse_iso(st.get("loginExpiresAt"))
+    org = f" ({st['orgName']})" if st.get("orgName") else ""
+    say(green("✓ ") + f"'{acct.name}' is signed in as {signed}{org}."
+        + (f" This sign-in lasts until {short_date(ends)}." if ends else ""))
+    return True
+
+
+def verify_token(token):
+    """One tiny request with the token, in a throwaway config folder so Claude
+    can't fall back to a saved sign-in. Returns (ok, output)."""
+    tmp = Path(tempfile.mkdtemp(prefix="cca-check-"))
+    try:
+        (tmp / "config").mkdir()
+        (tmp / "work").mkdir()
+        env = scrubbed(os.environ, AUTH_VARS + SESSION_VARS + CCA_VARS + ("BROWSER",))
+        env.update(CLAUDE_CONFIG_DIR=str(tmp / "config"), CLAUDE_CODE_OAUTH_TOKEN=token)
+        cmd = [claude_bin(), "-p", "Reply with the single word: ok", "--model", "haiku",
+               "--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence",
+               "--disable-slash-commands", "--tools", ""]
+        r = subprocess.run(cmd, cwd=tmp / "work", env=env, capture_output=True, text=True,
+                           timeout=180, stdin=subprocess.DEVNULL)
+        out = (r.stdout + r.stderr).strip().replace(token, "<token>")
+        return r.returncode == 0 and bool(r.stdout.strip()), out[-600:]
+    except subprocess.TimeoutExpired:
+        return False, "no answer within 3 minutes"
+    except OSError as e:
+        return False, str(e)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def save_token(acct, token, seconds, verified, valid_for):
+    write_atomic(acct.token_file, (token + "\n").encode(), 0o600)
+    now = time.time()
+    meta = acct.meta()
+    meta["token"] = {"created": now, "expires": now + seconds, "verified": bool(verified),
+                     "valid_for": valid_for or "1 year"}
+    acct.save_meta(meta)
+    return now + seconds
+
+
+def _creds_fingerprint(acct):
+    try:
+        st = (acct.claude / ".credentials.json").stat()
+        return (st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return None
+
+
+def token_flow(acct, paste=False, intro=True):
+    if intro:
+        say("")
+        say(bold(f"1-year token for '{acct.name}'"))
+        say("A sign-in lasts about a month. This token lasts a year, so the account keeps")
+        say("working when the sign-in runs out, with no code from the account's owner.")
+        say("One more click in the same browser, no new code.")
+        say("")
+    token, valid_for, screen = None, None, None
+    if not (_tty(0) and _tty(1)):
+        say(f"Making the 1-year token needs a terminal. Run this in one: cca token {acct.name}")
+        return False
+    if not paste:
+        before = _creds_fingerprint(acct)
+        _code, screen = run_tui_capture([claude_bin(), "setup-token"], account_env(acct))
+        say("")
+        token, valid_for = extract_token(screen)
+        if _creds_fingerprint(acct) != before:
+            warn("setup-token changed this account's saved sign-in. Run `cca ls` to check it.")
+        if not token:
+            text = screen.text().lower()
+            if "does not permit" in text or "not permitted" in text:
+                say(red(f"{acct.name}'s organisation doesn't allow 1-year tokens.")
+                    + f" Its sign-in will need renewing each month: cca login {acct.name}")
+                return False
+            say("cca couldn't read the token off the screen.")
+    if not token:
+        try:
+            typed = getpass.getpass("Paste the token here (hidden; Enter to skip): ")
+        except (EOFError, KeyboardInterrupt):
+            typed = ""
+        token = "".join(typed.split())
+        if not token:
+            say(f"No token saved. Make one any time with: cca token {acct.name}")
+            return False
+        if not TOKEN_RE.fullmatch(token):
+            say(red("That doesn't look like a token.") + f" Try again with: cca token {acct.name} --paste")
+            return False
+    say("Checking the token with one tiny request…")
+    ok, detail = verify_token(token)
+    if not ok:
+        say(red("The token didn't work:"))
+        say(dim(detail or "(no output)"))
+        if not confirm("Save it anyway?", default=False):
+            say(f"Not saved. Try again with: cca token {acct.name}")
+            return False
+    ends = save_token(acct, token, parse_validity(valid_for), ok, valid_for)
+    say(green("✓ ") + f"Saved '{acct.name}''s 1-year token (until {short_date(ends)}).")
+    return True
+
+
+# ------------------------------------------------------------- commands
+
+def take_flags(args, flags):
+    """Split args into positionals and the given flags ({'--x': takes_value})."""
+    pos, out, i = [], {}, 0
+    while i < len(args):
+        a = args[i]
+        name, _, inline = a.partition("=")
+        if name in flags:
+            if flags[name]:
+                if inline:
+                    out[name] = inline
+                elif i + 1 < len(args):
+                    out[name] = args[i + 1]
+                    i += 1
+                else:
+                    die(f"{name} needs a value.")
+            else:
+                out[name] = True
+        elif a.startswith("--"):
+            die(f"Unknown option {a}. See `cca help`.")
+        else:
+            pos.append(a)
+        i += 1
+    return pos, out
+
+
+def print_banner(acct, mode, li, ti, why=None):
+    email = li["email"] or acct.meta().get("email") or "?"
+    now = time.time()
+    because = f" · {why}" if why else ""
+    if mode == "login":
+        tail = f"sign-in until {short_date(li['expires'])}" if li["expires"] else "signed in"
+        say(dim("▸ Claude account: ") + bold(acct.name) + dim(f" · {email} · {tail}{because}"))
+        if li["expires"] and li["expires"] - now < WARN_LOGIN:
+            after = " (the 1-year token takes over after that)" if token_usable(ti) else ""
+            warn(f"'{acct.name}''s sign-in ends {until(li['expires'])}{after}. Renew it: cca login {acct.name}")
+    else:
+        say(dim("▸ Claude account: ") + bold(acct.name) + dim(f" · {email} · 1-year token{because}"))
+        if login_usable(li):
+            why = "You chose the token (--token)"
+        elif li["signed_in"] and li["expires"]:
+            why = f"The sign-in ended {short_date(li['expires'])}"
+        else:
+            why = "There's no sign-in"
+        say(dim(f"  {why}, so Claude in Chrome and claude.ai connectors are off in this session."
+                + ("" if login_usable(li) else f" Get them back: cca login {acct.name}")))
+    if ti and ti["expires"] and ti["expires"] - now < WARN_TOKEN:
+        warn(f"'{acct.name}''s 1-year token ends {until(ti['expires'])}. Make a new one: cca token {acct.name}")
+
+
+def launch(acct, args, force=None, why=None):
+    if acct.is_default:
+        exec_claude(args, default_env())
+    if not acct.exists():
+        die(f"There's no account called '{acct.name}'. `cca ls` lists them.")
+    notes, carried = prepare(acct)
+    try:
+        mode, li, ti = choose_auth(acct, force)
+    except NeedsSignIn as e:
+        if force == "token" or not (_tty(0) and _tty(2)):
+            raise
+        warn(e.why + ".")
+        if not confirm(f"Sign in to '{acct.name}' now?", default=True):
+            die(f"Not started. Sign in when you're ready: cca login {acct.name}")
+        if not renew(acct):
+            die(f"'{acct.name}' isn't signed in, so it can't start.")
+        mode, li, ti = choose_auth(acct, force)
+    token = read_token(acct) if mode == "token" else None
+    print_banner(acct, mode, li, ti, why)
+    for n in notes:
+        warn(n)
+    if carried:
+        say(dim(f"  '{acct.name}' keeps its own settings for: {', '.join(sorted(carried))}"))
+    exec_claude(args, account_env(acct, mode, token))
+
+
+def run_auto(args):
+    """What plain `claude` does through the shell function."""
+    choice = resolve(args)
+    if choice.kind == "pick":
+        return cmd_pick(choice.args)
+    if choice.kind == "pass":
+        exec_claude(choice.args, scrubbed(os.environ, ("CCA_USE", "CCA_SHELL")))
+    if choice.note:
+        warn(choice.note)
+    launch(Account(choice.name), choice.args, why=choice.why)
+
+
+def cmd_run(args):
+    i, auto, force = 0, False, None
+    while i < len(args) and args[i] == "--auto":
+        auto, i = True, i + 1
+    if auto:
+        rest = args[i:]
+        return run_auto(rest[1:] if rest[:1] == ["--"] else rest)
+    if i >= len(args):
+        die("Which account? cca run <name> [claude options]")
+    name, i = args[i], i + 1
+    while i < len(args) and args[i] in ("--token", "--login"):
+        force, i = args[i][2:], i + 1
+    if i < len(args) and args[i] == "--":
+        i += 1
+    launch(get_account(name), args[i:], force)
+
+
+def offer_token(acct, ti=None):
+    """Ask before making a 1-year token: the account's owner can see it."""
+    say("")
+    if ti and ti.get("expires"):
+        say(f"'{acct.name}''s 1-year token ends {until(ti['expires'])}.")
+    say("A 1-year token keeps this account working after the sign-in ends (about a month),")
+    say("with no new code. The account's owner can see it at claude.ai/settings/claude-code")
+    say("and revoke it there, so make one only if they're fine with that.")
+    return confirm("Make a 1-year token now?", default=True)
+
+
+def renew(acct, email=None, sso=False, offer=True):
+    """Sign the account in (in its own browser), then offer a 1-year token if
+    it has none or it ends within 60 days. True when signed in."""
+    if email:
+        meta = acct.meta()
+        meta["email"] = email
+        acct.save_meta(meta)
+    was_running = bool(browser_pids(acct))
+    try:
+        if not login_flow(acct, email, sso):
+            return False
+        ti = token_info(acct)
+        if offer and _tty(0) and (not ti or not ti["expires"] or ti["expires"] - time.time() < 60 * DAY):
+            if offer_token(acct, ti):
+                token_flow(acct, intro=False)
+    finally:
+        close_browser(acct, was_running)
+    return True
+
+
+def cmd_add(args):
+    pos, opt = take_flags(args, {"--email": True, "--sso": False, "--no-login": False,
+                                 "--no-token": False, "--note": True})
+    if len(pos) != 1:
+        die("Usage: cca add <name> [--email them@example.com] [--sso] [--note text]")
+    name = pos[0]
+    validate_new_name(name)
+    acct = Account(name)
+    if acct.exists():
+        die(f"'{name}' already exists. Renew its sign-in with: cca login {name}")
+    email = opt.get("--email")
+    if email and "@" not in email:
+        die(f"'{email}' isn't an email address.")
+    ensure_home()
+    acct.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(acct.dir, 0o700)
+    acct.save_meta({"name": name, "email": email, "note": opt.get("--note"), "created": time.time()})
+    notes, _ = prepare(acct)
+    for n in notes:
+        warn(n)
+    seed_browser_profile(acct)
+    say(green("✓ ") + f"Made '{name}' in {tilde(acct.dir)}. It shares your CLAUDE.md, settings, "
+        "skills, agents, plugins, history and memory.")
+    if opt.get("--no-login"):
+        say(f"Sign it in when you're ready: cca login {name}")
+        return 0
+    if not renew(acct, None, bool(opt.get("--sso")), offer=not opt.get("--no-token")):
+        return 1
+    say("")
+    say(bold("Ready.") + f" Start Claude as '{name}' with: cca {name}")
+    say(f"To have plain `claude` use '{name}' in a project folder:  cca map {name} <folder>")
+    return 0
+
+
+def cmd_login(args):
+    pos, opt = take_flags(args, {"--sso": False, "--email": True, "--no-token": False})
+    if len(pos) != 1:
+        die("Usage: cca login <name> [--email them@example.com] [--sso]")
+    acct = get_account(pos[0])
+    if acct.is_default:
+        die("Your default account isn't managed by cca. Use /login in a normal `claude` session.")
+    prepare(acct)
+    ok = renew(acct, opt.get("--email"), bool(opt.get("--sso")), offer=not opt.get("--no-token"))
+    return 0 if ok else 1
+
+
+def cmd_token(args):
+    pos, opt = take_flags(args, {"--paste": False})
+    if len(pos) != 1:
+        die("Usage: cca token <name> [--paste]")
+    acct = get_account(pos[0])
+    if acct.is_default:
+        die("cca only keeps tokens for the accounts it manages.")
+    prepare(acct)
+    was_running = bool(browser_pids(acct))
+    try:
+        return 0 if token_flow(acct, paste=bool(opt.get("--paste"))) else 1
+    finally:
+        close_browser(acct, was_running)
+
+
+def describe_signin(li):
+    if not li["signed_in"]:
+        return "not signed in"
+    if not li["expires"]:
+        return "signed in"
+    if li["expires"] <= time.time():
+        return f"ended {short_date(li['expires'])}"
+    return f"until {short_date(li['expires'])} ({_left(li['expires'], short=True)})"
+
+
+def describe_token(ti):
+    if not ti:
+        return "—"
+    if ti["expires"] and ti["expires"] <= time.time():
+        return f"ended {short_date(ti['expires'])}"
+    return f"until {short_date(ti['expires'])}" if ti["expires"] else "saved"
+
+
+def accounts_table(marked):
+    """The table `cca ls` prints, ● in front of `marked`; in colour on a terminal."""
+    cfg = load_config()
+    counts = count_sessions()
+    rows = []
+    for name in [DEFAULT] + account_names():
+        a = Account(name)
+        li, ti = login_info(a), token_info(a)
+        folders = [("every folder without a mapping" if r["path"] == "/" else tilde(r["path"]))
+                   for r in cfg["routes"] if r["account"] == name]
+        if name == DEFAULT and not any(r["path"] == "/" for r in cfg["routes"]):
+            folders = folders or ["everywhere else"]
+        u = plan_usage(a)
+        _state, sgr = account_state(a)
+        n = counts.get(str(a.claude), 0)
+        rows.append([
+            ("●" if name == marked else " ", "36"),
+            (shown(name), "1;36" if name == marked else "1"),
+            (usage_text(u), "".join(_c(c, t) for t, c in usage_segments(u))),
+            (li["email"] or "—", ""),
+            (describe_signin(li), sgr),
+            (describe_token(ti), "2" if describe_token(ti) == "—" else ""),
+            (str(n) if n else "—", "32" if n else "2"),
+            (", ".join(folders) or "—", "2" if not folders else ""),
+        ])
+    head = [(h, "2") for h in (" ", "ACCOUNT", "LIMITS LEFT", "EMAIL", "SIGN-IN", "1-YEAR TOKEN", "RUNNING", "FOLDERS")]
+    widths = [max(len(r[i][0]) for r in rows + [head]) for i in range(len(head))]
+
+    def cell(text, style, w):
+        shown = style if (style and "\x1b" in style) else _c(style, text) if style else text
+        return shown + " " * (w - len(text))
+
+    return ["  ".join(cell(t, st, w) for (t, st), w in zip(r, widths)).rstrip() for r in [head] + rows]
+
+
+def cmd_ls(args):
+    take_flags(args, {})
+    prune_renamed()
+    try:
+        here_choice = resolve([])
+    except CcaError:
+        here_choice = None
+    here_acct = here_choice.name if here_choice else None
+    for line in accounts_table(here_acct):
+        print(line)
+    print()
+    if here_choice and here_acct:
+        print(f"● = the account plain `claude` uses here ({here_choice.why}).")
+    elif here_choice:
+        print(f"Plain `claude` here runs as it is: {here_choice.why}.")
+    print("LIMITS LEFT: the 5-hour and weekly plan limits, as each account's status line last saw them.")
+    return 0
+
+
+def usage_rows():
+    """Every account's plan limits as its status line last saw them, for
+    `cca usage` and desktop cards. Reads files only: no network, no secrets."""
+    counts = count_sessions()
+    rows = []
+    for name in [DEFAULT] + account_names():
+        a = Account(name)
+        u = plan_usage(a)
+        row = {"name": shown(name), "email": login_info(a)["email"],
+               "running": counts.get(str(a.claude), 0),
+               "updated": (u or {}).get("updated")}
+        for key, _short, _long in WINDOWS:
+            w = (u or {}).get(key)
+            row[key] = None if w is None else {"left": w["left"], "used": 100 - w["left"], "resets": w["resets"]}
+        rows.append(row)
+    return rows
+
+
+def cmd_usage(args):
+    _pos, flags = take_flags(args, {"--json": False})
+    rows = usage_rows()
+    seen = [r for r in rows if r["updated"]]
+    latest = max(seen, key=lambda r: r["updated"])["name"] if seen else None
+    if flags.get("--json"):
+        print(json.dumps({"version": 1, "latest": latest, "accounts": rows}))
+        return 0
+    width = max(len(r["name"]) for r in rows)
+    for name, r in zip([DEFAULT] + account_names(), rows):
+        segs = usage_segments(plan_usage(Account(name)))
+        mark = "●" if r["name"] == latest else " "
+        print(f"{mark} {bold(r['name'].ljust(width))}  " + "".join(_c(c, t) for t, c in segs))
+    if latest:
+        print(dim(f"● = the account whose status line reported last ({latest})."))
+    return 0
+
+
+def cmd_global(args):
+    pos, opt = take_flags(args, {"--off": False})
+    cfg = load_config()
+    cur = next((r for r in cfg["routes"] if r["path"] == "/"), None)
+    if opt.get("--off") or pos == ["off"]:
+        if not cur:
+            say("There's no global account: folders without a mapping use your default account.")
+            return 0
+        cfg["routes"] = [r for r in cfg["routes"] if r["path"] != "/"]
+        save_config(cfg)
+        say(green("✓ ") + f"Folders without a mapping use your default account again (not '{cur['account']}').")
+        return 0
+    if not pos:
+        if cur:
+            say(f"Global account: '{cur['account']}'. Plain `claude` uses it in every folder without a mapping "
+                "of its own.")
+            say(dim("  Back to your default account: cca global --off"))
+        else:
+            say("There's no global account: folders without a mapping use your default account.")
+            say(dim("  Set one: cca global <name>"))
+        return 0
+    if len(pos) != 1:
+        die("Usage: cca global <name>   or   cca global --off")
+    acct = get_account(pos[0])
+    cfg["routes"] = [r for r in cfg["routes"] if r["path"] != "/"]
+    if not acct.is_default:
+        cfg["routes"].append({"path": "/", "account": acct.name})
+    save_config(cfg)
+    if acct.is_default:
+        say(green("✓ ") + "Folders without a mapping use your default account.")
+    else:
+        say(green("✓ ") + f"Plain `claude` now uses '{acct.name}' in every folder without a mapping of its own.")
+        say(dim("  Mapped folders keep their account (cca ls). Back to your default account: cca global --off"))
+    return 0
+
+
+def cmd_map(args):
+    pos, _ = take_flags(args, {})
+    if len(pos) not in (1, 2):
+        die("Usage: cca map <name> [folder]   (folder defaults to this one)")
+    acct = get_account(pos[0])
+    folder = norm_dir(pos[1] if len(pos) == 2 else (cwd_or_none() or die("This folder no longer exists.")))
+    if not os.path.isdir(folder):
+        die(f"{folder} isn't a folder.")
+    cfg = load_config()
+    cfg["routes"] = [r for r in cfg["routes"] if r["path"] != folder]
+    cfg["routes"].append({"path": folder, "account": acct.name})
+    save_config(cfg)
+    say(green("✓ ") + f"Plain `claude` in {tilde(folder)} and its sub-folders now uses '{acct.name}'.")
+    return 0
+
+
+def cmd_unmap(args):
+    pos, _ = take_flags(args, {})
+    if len(pos) > 1:
+        die("Usage: cca unmap [folder]")
+    folder = norm_dir(pos[0] if pos else (cwd_or_none() or die("This folder no longer exists.")))
+    cfg = load_config()
+    keep = [r for r in cfg["routes"] if r["path"] != folder]
+    if len(keep) == len(cfg["routes"]):
+        r = route_for(folder, cfg["routes"])
+        if r:
+            die(f"{tilde(folder)} isn't mapped itself; it gets '{r['account']}' from {tilde(r['path'])}. "
+                f"Run: cca unmap {shlex.quote(tilde(r['path']))}")
+        die(f"{tilde(folder)} isn't mapped to any account.")
+    cfg["routes"] = keep
+    save_config(cfg)
+    say(green("✓ ") + f"Removed the mapping for {tilde(folder)}.")
+    return 0
+
+
+def cmd_which(args):
+    pos, _ = take_flags(args, {})
+    folder = norm_dir(pos[0]) if pos else (cwd_or_none() or "/")
+    choice = resolve([], cwd=folder)
+    print(choice.name or "?")
+    say(dim(f"  because: {choice.why}"))
+    if choice.note:
+        warn(choice.note)
+    return 0
+
+
+def cmd_use(args):
+    """`cca use` runs in the shell function, which keeps the choice in a shell
+    variable that is never exported. These are the function's helpers."""
+    sess = Session()
+    if sess.inside and args[:1] != ["--check"] and args != ["--pick"]:
+        return session_use(sess, args)
+    if args[:1] == ["--check"] and len(args) == 2:
+        name = args[1]
+        get_account(name)  # stops with the list of accounts if there's no such one
+        say(green("✓ ") + f"This terminal now uses '{name}' for plain `claude`, in every folder.")
+        here = cwd_or_none()
+        route = route_for(here) if here else None
+        if route and route["account"] != name:
+            say(dim(f"  That includes {tilde(route['path'])}, which is mapped to '{route['account']}'."))
+        say(dim("  Back to folder mappings: cca use --off"))
+        return 0
+    if args == ["--pick"]:
+        return cmd_pick([], mode="use")
+    die("`cca use` works through the shell setup, which keeps the choice in this terminal only.\n"
+        "  Run `cca setup-shell`, open a new terminal, then: cca use <name>\n"
+        "  For a single session: claude @<name>   (or: cca <name>)")
+
+
+# ------------------------------------------------ inside a running session
+#
+# /account-switch closes the session and the conversation carries on in the
+# same terminal: cca leaves a note in ~/.claude-accounts/run/<shell pid>.json,
+# ends the session (SIGTERM: Claude Code shuts down cleanly and saves the
+# conversation), and the shell function, which started that session, runs
+# `cca carry-on`. That starts the other account with --resume <session id>;
+# history is shared, so it's the same conversation, same session id.
+
+class Session:
+    """The Claude session cca was called from (its tool shell, or the mod)."""
+
+    def __init__(self, env=None):
+        env = os.environ if env is None else env
+        self.id = env.get("CLAUDE_CODE_SESSION_ID") or ""
+        self.pid = int(env["CLAUDE_PID"]) if (env.get("CLAUDE_PID") or "").isdigit() else None
+        self.shell = int(env["CCA_SHELL"]) if (env.get("CCA_SHELL") or "").isdigit() else None
+        cfg = env.get("CLAUDE_CONFIG_DIR")
+        self.account = account_for_config_dir(cfg) if cfg else DEFAULT
+        self.inside = bool(SESSION_ID_RE.match(self.id) and self.pid)
+
+    def waiting_shell(self):
+        """The terminal shell that started this session through cca's shell
+        setup and waits for it: it can carry the conversation on."""
+        if not (self.inside and self.shell and self.account):
+            return None
+        if self.pid not in _ancestors(os.getpid()) or _ppid(self.pid) != self.shell:
+            return None
+        return self.shell
+
+
+def _ppid(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _ancestors(pid):
+    out = []
+    while pid and pid > 1 and len(out) < 64:
+        out.append(pid)
+        pid = _ppid(pid)
+    return out
+
+
+def run_dir():
+    d = CCA_HOME / "run"
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d
+
+
+def handoff(action, name=None, confirmed=False, email=None):
+    """Close this session and carry its conversation on in the terminal that
+    started it: on another account ("switch"; no name = choose there), or back
+    on this one after a sign-in ("login") or a new account ("add")."""
+    sess = Session()
+    if not sess.inside:
+        die("That's for inside a Claude session (/account-switch there). In a terminal: claude @<name> -c")
+    if action == "add":
+        validate_new_name(name)
+        if Account(name).exists():
+            die(f"'{name}' already exists. /account-switch {name} moves this conversation there.")
+        if email and "@" not in email:
+            die(f"'{email}' isn't an email address.")
+    elif name:
+        name = get_account(name).name
+    if action == "switch" and name and name == sess.account:
+        say(f"This conversation is already on '{name}'.")
+        return 0
+    if action == "login" and not name:
+        die("Which account? /account-login <account>")
+    if action == "login" and name == DEFAULT:
+        die("Your default account signs in with /login.")
+    shell = sess.waiting_shell()
+    if not shell:
+        say("This session can't reopen by itself: it wasn't started by plain `claude` (or `cca`) in a terminal "
+            "with cca's shell setup.")
+        if action == "switch":
+            say(f"  Type /exit, then: claude @{name or '<account>'} --resume {sess.id}")
+        elif action == "login":
+            say(f"  In another terminal: cca login {name}")
+        else:
+            say(f"  In another terminal: cca add {name}" + (f" --email {email}" if email else ""))
+        return 1
+    write_json(run_dir() / f"{shell}.json", {
+        "v": 1, "action": action, "account": name, "email": email, "confirmed": bool(confirmed),
+        "session": sess.id, "from": sess.account, "claude_pid": sess.pid, "created": time.time()})
+    if action == "switch":
+        say(f"Closing this session: the conversation carries on as '{name}' in a moment." if name else
+            "Closing this session to show your accounts: the conversation carries on on the one you pick.")
+    else:
+        say(f"Closing this session to {'renew' if action == 'login' else 'add'} '{name}' in your terminal: "
+            "the conversation carries on right after.")
+    os.kill(sess.pid, signal.SIGTERM)
+    return 0
+
+
+def cmd_switch(args):
+    pos, opt = take_flags(args, {"--yes": False})
+    if len(pos) > 1:
+        die("Usage: cca switch [account]   (inside a Claude session; /account-switch does the same)")
+    return handoff("switch", pos[0] if pos else None, confirmed=bool(opt.get("--yes")))
+
+
+def resume_args(acct, sid):
+    """--resume the conversation, when it has something to resume yet."""
+    if SESSION_ID_RE.match(sid) and any((acct.claude / "projects").glob(f"*/{sid}.jsonl")):
+        return ["--resume", sid]
+    say(dim("  The conversation had no messages yet, so this starts a new one."))
+    return []
+
+
+def trusting_key(projects, folder):
+    """The entry in a .claude.json `projects` that trusts this folder: its own,
+    or the nearest folder above it."""
+    best = None
+    for k, v in projects.items():
+        if not (isinstance(k, str) and k.startswith("/") and isinstance(v, dict)
+                and v.get("hasTrustDialogAccepted") is True):
+            continue
+        if folder == k or folder.startswith(k.rstrip("/") + "/"):
+            if best is None or len(k) > len(best):
+                best = k
+    return best
+
+
+def here_paths():
+    """This folder as Claude may have recorded it: its real path, and the
+    path you reached it by if that went through a link."""
+    here = os.getcwd()
+    pwd = os.path.normpath(os.environ.get("PWD") or "/nonexistent")
+    try:
+        same = pwd != here and os.path.isabs(pwd) and os.path.samefile(pwd, here)
+    except OSError:
+        same = False
+    return [here, pwd] if same else [here]
+
+
+def folder_trusted(acct, folders):
+    g = try_json(acct.global_json, {})
+    p = g.get("projects") if isinstance(g, dict) else None
+    return isinstance(p, dict) and any(trusting_key(p, f) for f in folders)
+
+
+def carry_trust(frm, to, folders):
+    """You trusted this folder on the account the conversation was on, so the
+    account it moves to doesn't stop to ask again. (Claude's trust question
+    answers "No, exit" to a quick Enter.) Written only while none of that
+    account's sessions run, since they rewrite the same file. Your own
+    ~/.claude.json is never written."""
+    if to.is_default or count_sessions().get(str(to.claude)):
+        return
+    src, dst = try_json(frm.global_json, {}), try_json(to.global_json, None)
+    if not (isinstance(src, dict) and isinstance(dst, dict)):
+        return
+    theirs, ours = src.get("projects"), dst.get("projects", {})
+    if not (isinstance(theirs, dict) and isinstance(ours, dict)):
+        return
+    if any(trusting_key(ours, f) for f in folders):
+        return
+    for f in folders:
+        key = trusting_key(theirs, f)
+        if key:
+            entry = ours.get(key) if isinstance(ours.get(key), dict) else {}
+            dst["projects"] = {**ours, key: {**entry, "hasTrustDialogAccepted": True}}
+            write_json(to.global_json, dst)
+            return
+
+
+def confirm_carry(frm, to):
+    """Asked only when the person didn't choose this themselves (`cca switch`
+    run without --yes, say by Claude) and it would leave the organisation."""
+    a, b = login_info(Account(frm))["org"], login_info(Account(to))["org"]
+    if a and b and a == b:
+        return True
+    return confirm(f"Carry this conversation on to '{to}'" + (f" ({b})" if b else "")
+                   + "? Everything in it goes to that account.", default=True)
+
+
+def carry_pick(frm):
+    """The arrow-key list: where the conversation goes. None = back where it was."""
+    if not (_tty(0) and _tty(2)):
+        return None
+    current = frm
+    while True:
+        name, action = Picker("carry", current, origin=frm).run()
+        if not name:
+            return None
+        current = name
+        if action == "login":
+            acct = Account(name)
+            prepare(acct)
+            renew(acct)
+            continue
+        return name
+
+
+def cmd_carry_on(args):
+    """Run by the shell function after a session closed for /account-switch,
+    /account-login or /account-add: the conversation carries on here."""
+    shell = args[0] if args else ""
+    if not shell.isdigit():
+        die("Usage: cca carry-on <shell pid>   (the shell setup runs this)")
+    note = CCA_HOME / "run" / f"{shell}.json"
+    req = try_json(note, None)
+    try:
+        note.unlink()
+    except FileNotFoundError:
+        pass
+    if not (isinstance(req, dict) and req.get("v") == 1 and os.environ.get("CCA_SHELL") == shell
+            and isinstance(req.get("created"), (int, float))
+            and 0 <= time.time() - req["created"] <= CARRY_MAX_AGE
+            and SESSION_ID_RE.match(str(req.get("session") or ""))
+            and req.get("action") in ("switch", "login", "add") and isinstance(req.get("from"), str)):
+        return 0  # stale or not for this terminal
+    sid, frm, action, name = req["session"], req["from"], req["action"], req.get("account")
+    try:
+        if action == "switch":
+            if not name:
+                name = carry_pick(frm)
+            elif not req.get("confirmed") and not confirm_carry(frm, name):
+                name = None
+            if name and name != frm:
+                acct = get_account(name)
+                say(dim("▸ ") + f"Carrying the conversation on to '{name}'.")
+                try:
+                    folders = here_paths()
+                    carry_trust(get_account(frm), acct, folders)
+                    asks = not folder_trusted(acct, folders)
+                except (OSError, CcaError, ValueError):
+                    asks = False  # it only saves a question
+                if asks:
+                    say(dim(f"  '{name}' hasn't trusted this folder yet, so Claude asks first. Answer yes."))
+                    say(dim(f"  If it exits instead, this brings the conversation back: claude @{frm} --resume {sid}"))
+                launch(acct, resume_args(acct, sid), why=f"carried on from '{frm}'")
+        elif action == "login":
+            acct = get_account(name)
+            prepare(acct)
+            renew(acct)
+        else:
+            cmd_add([name] + (["--email", req["email"]] if req.get("email") else []))
+    except CcaError as e:
+        say(red("cca: ") + str(e))
+    except KeyboardInterrupt:
+        say("")
+        say(f"Stopped. The conversation is saved: claude @{frm} --resume {sid}")
+        return 130
+    except Exception as e:  # noqa: BLE001 - whatever broke, the conversation goes back where it was
+        say(red("cca: ") + f"something went wrong ({type(e).__name__}: {e}).")
+    return reopen(frm, sid)
+
+
+def reopen(frm, sid):
+    """Back to the conversation on the account it was on."""
+    try:
+        acct = get_account(frm)
+        say(dim("▸ ") + f"Back to the conversation on '{frm}'.")
+        launch(acct, resume_args(acct, sid), why="where it was")
+    except CcaError as e:
+        say(red("cca: ") + str(e))
+    except KeyboardInterrupt:
+        say("")
+    say(f"The conversation is saved. Reopen it with: claude @{frm} --resume {sid}")
+    return 1
+
+
+def session_use(sess, rest):
+    """/account-use: the account plain `claude` uses in this terminal once this
+    session ends (the shell function applies it)."""
+    if len(rest) != 1:
+        say("Usage: /account-use <account>   or   /account-use --off")
+        say("  Sets the account plain `claude` uses in this terminal once this session ends.")
+        say("  To move this conversation now: /account-switch <account>")
+        return 1 if rest else 0
+    off = rest[0] in ("--off", "off")
+    name = None if off else get_account(rest[0]).name
+    shell = sess.waiting_shell()
+    if not shell:
+        die("This session wasn't started from a terminal with cca's shell setup, so there's no terminal to set. "
+            "In a terminal: cca use <account>")
+    write_atomic(run_dir() / f"{shell}.use", ("--off" if off else name).encode())
+    if off:
+        say(green("✓ ") + "Once this session ends, this terminal follows folder mappings again.")
+    else:
+        say(green("✓ ") + f"Once this session ends, plain `claude` in this terminal uses '{name}', in every folder.")
+        if sess.account != name:
+            say(dim(f"  This conversation stays on '{sess.account}'. To move it now: /account-switch {name}"))
+    return 0
+
+
+def switch_label(name, u):
+    state, _color = account_state(Account(name))
+    return f"{shown(name)} · {usage_text(u)} · {state}"
+
+
+ASKS = {  # command: (dialog chip, question)
+    "account-switch": ("Switch", "Carry it on to which account?"),
+    "account-map": ("Map", "Which account should this project always use?"),
+    "account-global": ("Global", "Which account for every folder without a mapping?"),
+    "account-use": ("Terminal", "Which account should this terminal use once this session ends?"),
+    "account-login": ("Sign in", "Renew which account's sign-in?"),
+}
+OFF_CHOICE = {
+    "account-map": "No mapping here (remove this project's)",
+    "account-global": "Off: back to your default account",
+    "account-use": "Off: follow folder mappings again",
+}
+
+
+def ask_account(sess, cmd, page=0, typed=None):
+    """The arrow-key choice cca's mod shows: up to four rows a page, the
+    likeliest first, with "More accounts…" when they don't fit."""
+    header, question = ASKS[cmd]
+    names = [n for n in [DEFAULT] + account_names() if not (cmd == "account-switch" and n == sess.account)]
+    if not names:
+        say("There's no other account yet. Add one: /account-add <name> [email]")
+        return 0
+    usage = {n: plan_usage(Account(n)) for n in names}
+    near = did_you_mean(typed, names) if typed else []
+    names.sort(key=lambda n: (n not in near, near.index(n) if n in near else 0,
+                              cmd != "account-switch" and n != sess.account, -usage_rank(usage[n]), n))
+    items = [(switch_label(n, usage[n]) + (" · this conversation" if n == sess.account else ""), n) for n in names]
+    if cmd in OFF_CHOICE:
+        items.append((OFF_CHOICE[cmd], "--off"))
+    rest = items[page * 3:]
+    shown = rest if len(rest) <= 4 else rest[:3] + [(f"More accounts… ({len(rest) - 3} more)", f"--page={page + 1}")]
+    if len(shown) < 2:
+        shown.append(("All accounts, in the terminal (details, sign in)", PICK_ALL) if cmd == "account-switch"
+                     else ("Cancel", "--cancel"))
+    lead = ""
+    if typed:
+        lead = f"There's no account called '{typed}'. "
+    elif cmd == "account-switch" and sess.account:
+        lead = f"This conversation is on '{sess.account}' ({usage_text(plan_usage(Account(sess.account)))}). "
+    elif cmd == "account-global":
+        g = next((r["account"] for r in load_config()["routes"] if r["path"] == "/"), None)
+        lead = f"Now: {g or 'your default account'}. "
+    print(json.dumps({"ask": {"question": lead + question, "header": header,
+                              "options": [{"label": l, "value": v} for l, v in shown],
+                              "then": ["slash", cmd, "--raw"]}}))
+    return 0
+
+
+def ask_switch(sess):
+    return ask_account(sess, "account-switch")
+
+
+def slash_complete(sess):
+    """Account names for the mod's typeahead, each with its limits and sign-in."""
+    rows = []
+    for n in [DEFAULT] + account_names():
+        u = plan_usage(Account(n))
+        r = usage_rank(u)
+        dot = "⚪" if r < 0 else _dot(r)
+        state, _ = account_state(Account(n))
+        rows.append({"name": shown(n), "description": f"{dot} {usage_text(u)} · {state}"})
+    print(json.dumps({"current": shown(sess.account) if sess.account else "", "names": rows}))
+    return 0
+
+
+class MarkdownOut:
+    """Claude draws what a / command prints as Markdown: keep each line a line,
+    put account names in bold, and mark done, warnings and errors."""
+    NAME = re.compile(r"'([A-Za-z0-9][A-Za-z0-9._-]{0,31})'")
+    ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+    def __init__(self, raw):
+        self.raw, self.buf = raw, ""
+
+    def write(self, text):
+        self.buf += text
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            self.raw.write(self.line(line) + "\n")
+        return len(text)
+
+    def flush(self):
+        if self.buf:
+            self.raw.write(self.line(self.buf))
+            self.buf = ""
+        self.raw.flush()
+
+    def line(self, text):
+        text = self.ANSI.sub("", text)
+        if text.startswith(('{"ask"', "|")) or not text.strip() or text.startswith(("**", "_", "`/")):
+            return text
+        body = text.strip()
+        for old, new in (("cca: ", "❌ "), ("✓ ", "✅ "), ("! ", "⚠️ "), ("▸ ", "▶ ")):
+            if body.startswith(old):
+                body = new + body[len(old):]
+                break
+        parts = body.split("`")  # leave `code` alone
+        parts[::2] = [self.NAME.sub(r"**\1**", x) for x in parts[::2]]
+        return "`".join(parts) + "  "
+
+
+def _dot(left):
+    return "🟢" if left >= 50 else "🟡" if left >= 20 else "🔴"
+
+
+def _md(text):
+    return str(text).replace("|", "\\|")
+
+
+def md_usage(u):
+    """Limits left as Markdown, a coloured dot per window."""
+    if not u:
+        return "⚪ _not seen yet_"
+    parts = [f"{_dot(w['left'])} {short} **{w['left']}%**"
+             for key, short, _long in WINDOWS if (w := u.get(key))]
+    out = " · ".join(parts) or "⚪ _not seen yet_"
+    if u.get("updated") and time.time() - u["updated"] > 15 * 60:
+        out += f" _({ago(u['updated'])})_"
+    return out
+
+
+def md_signin(li, ti):
+    text = describe_signin(li)
+    if login_usable(li):
+        soon = li["expires"] and li["expires"] - time.time() < WARN_LOGIN
+        return ("🟡 " if soon else "🟢 ") + text
+    return ("🟡 " if token_usable(ti) else "🔴 ") + text
+
+
+def accounts_markdown(marked):
+    """/accounts inside Claude, which draws its output as Markdown."""
+    cfg = load_config()
+    counts = count_sessions()
+    rows = ["| | Account | Limits left | Email | Sign-in | 1-year token | Running | Folders |",
+            "|:-:|---|---|---|---|---|:-:|---|"]
+    for name in [DEFAULT] + account_names():
+        a = Account(name)
+        li, ti = login_info(a), token_info(a)
+        folders = [("every folder without a mapping" if r["path"] == "/" else tilde(r["path"]))
+                   for r in cfg["routes"] if r["account"] == name]
+        if name == DEFAULT and not any(r["path"] == "/" for r in cfg["routes"]):
+            folders = folders or ["everywhere else"]
+        token = describe_token(ti)
+        n = counts.get(str(a.claude), 0)
+        rows.append("| " + " | ".join([
+            "●" if name == marked else "",
+            f"**{_md(shown(name))}**" if name == marked else _md(shown(name)),
+            md_usage(plan_usage(a)),
+            _md(li["email"] or "—"),
+            md_signin(li, ti),
+            _md(token) if token and token != "—" else "—",
+            str(n) if n else "—",
+            _md(", ".join(folders)) if folders else "—",
+        ]) + " |")
+    return rows
+
+
+def slash_accounts(sess):
+    here = cwd_or_none()
+    lines = []
+    if sess.inside and sess.account:
+        li = login_info(Account(sess.account))
+        lines.append(f"**This conversation:** `{shown(sess.account)}`" + (f" · {li['email']}" if li["email"] else ""))
+        lines.append("")
+    if here:
+        name, why = folder_account(here)
+        lines.append(f"**Plain `claude` in {_md(tilde(here))}:** `{shown(name)}` · {_md(why)}")
+    lines.append("")
+    lines += accounts_markdown(sess.account if sess.inside else None)
+    lines.append("")
+    lines.append("_Limits left: 5-hour and weekly, as each account's status line last saw them. "
+                 "🟢 plenty · 🟡 getting low · 🔴 nearly out._")
+    lines.append("")
+    lines.append("`/account-switch <name>` moves this conversation · `/account-map <name>` sets this project's account")
+    say("\n".join(lines))
+    return 0
+
+
+def cmd_slash(args):
+    """The /accounts and /account-* commands inside Claude: cca's mod, or the
+    command files in ~/.claude/commands. Everything goes to stdout, in order."""
+    if args[:1] == ["complete"]:
+        return slash_complete(Session())
+    sys.stdout = sys.stderr = MarkdownOut(sys.__stdout__)
+    if not args:
+        die("Usage: cca slash <command> [words]   (Claude's /account commands run this)")
+    name, rest = args[0], args[1:]
+    if rest[:1] == ["--raw"]:
+        try:
+            rest = shlex.split(rest[1]) if len(rest) > 1 else []
+        except ValueError as e:
+            die(f"Couldn't read that ({e}).")
+    rest = [canon(a) for a in rest] if name != "account-add" else rest
+    sess = Session()
+    if name == "accounts":
+        return slash_accounts(sess)
+    if name == "account-rename":
+        return cmd_rename(rest)
+    if name in ASKS:
+        ask = os.environ.get("CCA_ASK") == "1"
+        first = rest[0] if rest else ""
+        if first == "--cancel":
+            say("Left as it was.")
+            return 0
+        if first.startswith("--page=") and ask:
+            page = first[7:]
+            return ask_account(sess, name, page=int(page) if page.isdigit() else 0)
+        known = first in ("", DEFAULT, PICK_ALL) or (first in ("--off", "off") and name in OFF_CHOICE) or (
+            NAME_RE.match(first) and Account(first).exists())
+        if ask and (not first or not known):
+            return ask_account(sess, name, typed=first or None)
+        if not known:
+            get_account(first)  # says which name you probably meant
+    if name == "account-switch":
+        if len(rest) > 1:
+            die("Usage: /account-switch [account]")
+        target = rest[0] if rest and rest[0] != PICK_ALL else None
+        return handoff("switch", target, confirmed=True)
+    if name == "account-map":
+        if rest in (["--off"], ["off"]):
+            return cmd_unmap([])
+        if len(rest) > 1:
+            die("Usage: /account-map [account | --off]")
+        target = rest[0] if rest else sess.account
+        if not target:
+            die("Which account? /account-map <account>")
+        return cmd_map([target])
+    if name == "account-global":
+        return cmd_global(rest)
+    if name == "account-use":
+        return session_use(sess, rest)
+    if name == "account-login":
+        if len(rest) > 1:
+            die("Usage: /account-login [account]")
+        return handoff("login", rest[0] if rest else sess.account)
+    if name == "account-add":
+        if len(rest) not in (1, 2):
+            die("Usage: /account-add <name> [email]")
+        return handoff("add", rest[0], email=rest[1] if len(rest) == 2 else None)
+    die(f"cca has no /{name}.")
+
+
+def cmd_browser(args):
+    pos, _ = take_flags(args, {})
+    if len(pos) not in (1, 2):
+        die("Usage: cca browser <name> [url]")
+    acct = get_account(pos[0])
+    url = pos[1] if len(pos) == 2 else "https://claude.ai/"
+    if acct.is_default:
+        return subprocess.call(["xdg-open", url])
+    install_helpers()
+    env = account_env(acct)
+    env["CCA_FORCE_PROFILE"] = "1"
+    return subprocess.call([str(CCA_HOME / "bin" / "browser"), url], env=env)
+
+
+def cmd_reset_settings(args):
+    pos, _ = take_flags(args, {})
+    if len(pos) != 1:
+        die("Usage: cca reset-settings <name>")
+    acct = get_account(pos[0])
+    if acct.is_default:
+        die("That's for accounts cca manages.")
+    own = account_settings_diff(acct)
+    with locked(acct.dir / ".lock"):
+        sync_settings(acct, reset=True)
+    say(green("✓ ") + f"'{acct.name}' now uses exactly your settings"
+        + (f" (dropped its own: {', '.join(sorted(own))})." if own else "."))
+    return 0
+
+
+def good(msg):
+    say(green("✓ ") + msg)
+
+
+def prune_renamed():
+    """A renamed account leaves a link under its old name while sessions
+    started before still use that folder. It goes once they've all ended."""
+    root = CCA_HOME / "accounts"
+    try:
+        links = [p for p in root.iterdir() if p.is_symlink()]
+    except FileNotFoundError:
+        return
+    if not links:
+        return
+    counts = count_sessions(raw=True)
+    for link in links:
+        if not counts.get(str(link / "claude")):
+            try:
+                link.unlink()
+            except OSError:
+                pass
+
+
+def cmd_rename(args):
+    global _DEFAULT_NAME
+    pos, _ = take_flags(args, {})
+    if len(pos) != 2:
+        die("Usage: cca rename <account> <new name>   (e.g. cca rename default me)")
+    old, new = canon(pos[0]), pos[1]
+    if old == DEFAULT and new in (DEFAULT, default_name()):
+        cfg = load_config()
+        cfg.pop("default_name", None)
+        save_config(cfg)
+        _DEFAULT_NAME = DEFAULT
+        good("Your default account is called 'default' again.")
+        return 0
+    if new in (DEFAULT, default_name()):
+        die(f"'{new}' is your default account's name. Pick another.")
+    validate_new_name(new)
+    if Account(new).exists() or os.path.lexists(CCA_HOME / "accounts" / new):
+        die(f"There's already an account called '{new}'.")
+    if old == DEFAULT:
+        cfg = load_config()
+        cfg["default_name"] = new
+        save_config(cfg)
+        _DEFAULT_NAME = new
+        good(f"Your default account (~/.claude) is now called '{new}'. Only the name changed, and typing default still works.")
+        return 0
+    acct = get_account(old)
+    if browser_pids(acct):
+        die(f"Close {old}'s browser window first: its profile is in use.")
+    src, dst = acct.dir, acct.dir.parent / new
+    running = count_sessions().get(str(acct.claude), 0)
+    with locked(CCA_HOME / "config.lock"):
+        os.rename(src, dst)
+        if running:
+            os.symlink(new, src)  # its running sessions keep their folder
+        meta = try_json(dst / "account.json", {})
+        if isinstance(meta, dict) and "name" in meta:
+            meta["name"] = new
+            write_json(dst / "account.json", meta)
+        cfg = load_config()
+        for r in cfg["routes"]:
+            if r["account"] == old:
+                r["account"] = new
+        save_config(cfg)
+    good(f"Renamed '{old}' to '{new}'. Its sign-in, token, browser profile and folder mappings came along.")
+    if running:
+        say(dim(f"  Its {running} running session(s) carry on; their status line shows '{old}' until they restart."))
+    return 0
+
+
+def cmd_rm(args):
+    pos, opt = take_flags(args, {"--yes": False, "--force": False})
+    if len(pos) != 1:
+        die("Usage: cca rm <name>")
+    acct = get_account(pos[0])
+    if acct.is_default:
+        die("cca can't remove your default account.")
+    running = count_sessions().get(str(acct.claude), 0)
+    if running and not opt.get("--force"):
+        die(f"'{acct.name}' has {running} Claude session(s) running. Close them first (or add --force).")
+    say(f"This deletes '{acct.name}' from this computer: its sign-in, 1-year token and browser profile.")
+    say("Your shared history, memory and settings stay.")
+    if not opt.get("--yes"):
+        if not _tty(0):
+            die("Add --yes to confirm.")
+        if input(f"Type {acct.name} to confirm: ").strip() != acct.name:
+            say("Nothing deleted.")
+            return 1
+    close_browser(acct, False)
+    cfg = load_config()
+    cfg["routes"] = [r for r in cfg["routes"] if r["account"] != acct.name]
+    save_config(cfg)
+    shutil.rmtree(acct.dir)
+    say(green("✓ ") + f"Deleted '{acct.name}'.")
+    say("The sign-in and token were only deleted here. To revoke them on Anthropic's side, the")
+    say("account's owner can do it in claude.ai settings, or they simply expire.")
+    return 0
+
+
+def rc_file():
+    """~/.zshrc, or ~/.bashrc when your login shell is bash (CCA_ZSHRC overrides)."""
+    if os.environ.get("CCA_ZSHRC"):
+        return Path(os.environ["CCA_ZSHRC"])
+    bash = os.path.basename(os.environ.get("SHELL", "")) == "bash"
+    return HOME / (".bashrc" if bash else ".zshrc")
+
+
+def rc_line():
+    snippet = CCA_HOME / "shell" / ("cca.bash" if rc_file().name.startswith(".bash") else "cca.zsh")
+    shown = "~" + str(snippet)[len(str(HOME)):] if str(snippet).startswith(str(HOME) + "/") else str(snippet)
+    return f"[[ -r {shown} ]] && source {shown}  # cca: pick the Claude account by folder"
+
+
+def cmd_setup_shell(args):
+    _, opt = take_flags(args, {"--remove": False})
+    rc = rc_file()
+    text = rc.read_text(encoding="utf-8") if rc.exists() else ""
+    lines = text.splitlines(keepends=True)
+    ours = [i for i, line in enumerate(lines) if "# cca: pick the Claude account by folder" in line]
+    mode = rc.stat().st_mode & 0o777 if rc.exists() else 0o644
+    if opt.get("--remove"):
+        cfg = load_config()
+        if cfg.pop("slash_commands", None):
+            save_config(cfg)
+        gone = remove_slash_commands()
+        if gone:
+            say(green("✓ ") + f"Removed /{', /'.join(gone)} from {tilde(DEFAULT_DIR / 'commands')}.")
+        if not ours:
+            say("cca isn't in " + tilde(rc) + ".")
+            return 0
+        for i in reversed(ours):
+            del lines[i]
+        write_atomic(rc, "".join(lines).encode(), mode)
+        say(green("✓ ") + f"Removed cca from {tilde(rc)}. Open a new terminal (or `unfunction claude`).")
+        return 0
+    install_helpers()
+    cfg = load_config()
+    if not cfg.get("slash_commands"):
+        cfg["slash_commands"] = True
+        save_config(cfg)
+    made, theirs = sync_slash_commands(create=True)
+    if made:
+        say(green("✓ ") + f"Added /{', /'.join(made)} to {tilde(DEFAULT_DIR / 'commands')}, for every account.")
+    for name in theirs:
+        say(yellow("! ") + f"{tilde(DEFAULT_DIR / 'commands' / (name + '.md'))} is your own, so cca left it "
+            f"and /{name} stays yours.")
+    if ours:
+        say(f"Already in {tilde(rc)}.")
+        return 0
+    backup = rc.with_name(rc.name + ".before-cca")
+    if rc.exists() and not backup.exists():
+        shutil.copy2(rc, backup)
+    line = rc_line() + "\n"
+    at = next((i for i, l in enumerate(lines) if l.strip().startswith("# must stay last")), None)
+    if at is not None:
+        lines[at:at] = [line, "\n"]
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines += ["\n", line]
+    write_atomic(rc, "".join(lines).encode(), mode)
+    say(green("✓ ") + f"Added cca to {tilde(rc)} (backup: {tilde(backup)}). Open a new terminal to use it.")
+    return 0
+
+
+def cmd_shell_init(args):
+    pos, _ = take_flags(args, {})
+    shell = pos[0] if pos else "zsh"
+    if shell not in ("zsh", "bash"):
+        die("cca shell-init zsh|bash")
+    print(ZSH_SNIPPET if shell == "zsh" else BASH_SNIPPET, end="")
+    return 0
+
+
+def cmd_doctor(args):
+    take_flags(args, {})
+    problems = 0
+
+    def good(m):
+        say(green("✓ ") + m)
+
+    def bad(m):
+        nonlocal problems
+        problems += 1
+        say(red("✗ ") + m)
+
+    def note(m):
+        say(yellow("! ") + m)
+
+    b = None
+    try:
+        b = claude_bin()
+        v = subprocess.run([b, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+        good(f"Claude Code {v} ({tilde(b)})")
+    except (CcaError, OSError, subprocess.TimeoutExpired) as e:
+        bad(f"Claude Code: {e}")
+    install_helpers()
+    mod = CCA_HOME / "mod"
+    if b and (mod / ".claude-plugin" / "plugin.json").is_file():
+        try:
+            r = subprocess.run([b, "plugin", "validate", str(mod)], capture_output=True, text=True, timeout=120,
+                               stdin=subprocess.DEVNULL)
+            if r.returncode == 0:
+                good("/accounts and /account-* load in this Claude Code (cca's mod, in sessions cca starts).")
+            else:
+                last = [line.strip() for line in (r.stdout + r.stderr).splitlines() if line.strip()]
+                bad("cca's mod for /accounts and /account-* doesn't load in this Claude Code ("
+                    + (last[-1] if last else f"exit {r.returncode}") + "). The command files still work, "
+                    "through Claude.")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            note(f"Couldn't check cca's mod: {e}")
+    if load_config().get("slash_commands"):
+        missing = [n for n, _d, _h in SLASH_COMMANDS if not (DEFAULT_DIR / "commands" / f"{n}.md").exists()]
+        if missing:
+            note(f"/{', /'.join(missing)} aren't in {tilde(DEFAULT_DIR / 'commands')} any more, so sessions cca "
+                 "doesn't start lack them. Bring them back: cca setup-shell")
+        else:
+            good(f"The /account command files are in {tilde(DEFAULT_DIR / 'commands')}, for every account.")
+    for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+              "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_BASE_URL"):
+        if os.environ.get(k):
+            note(f"{k} is set in this shell. cca clears it for client accounts, but your default account uses it.")
+    settings = try_json(DEFAULT_DIR / "settings.json", {}) or {}
+    for k in ("apiKeyHelper", "forceLoginMethod", "forceLoginOrgUUID"):
+        if isinstance(settings, dict) and settings.get(k):
+            bad(f"{tilde(DEFAULT_DIR / 'settings.json')} sets {k}, which every account inherits and which overrides its sign-in.")
+    env_block = settings.get("env") if isinstance(settings, dict) else None
+    for k in (env_block or {}):
+        if k in AUTH_VARS or k.startswith("ANTHROPIC_"):
+            bad(f"{tilde(DEFAULT_DIR / 'settings.json')} sets env {k}, which every account inherits.")
+    if CCA_HOME.exists() and CCA_HOME.stat().st_mode & 0o077:
+        os.chmod(CCA_HOME, 0o700)
+        note(f"Tightened {tilde(CCA_HOME)} to owner-only.")
+    rc = rc_file()
+    if rc.exists() and "# cca: pick the Claude account by folder" in rc.read_text(encoding="utf-8"):
+        good(f"Shell setup is on in {tilde(rc)}: plain `claude` by folder, `claude @name`, `cca use`.")
+    else:
+        note("Shell setup is off: plain `claude` ignores folder mappings, and `claude @name` and "
+             "`cca use` aren't there. Turn it on: cca setup-shell")
+    li = login_info(Account(DEFAULT))
+    good(f"default: {li['email'] or '?'}, sign-in {describe_signin(li)}")
+    now = time.time()
+    install_helpers()
+    for name in account_names():
+        a = Account(name)
+        with locked(a.dir / ".lock"):
+            for n in sync_links(a):
+                note(n)
+            sync_settings(a)
+            seed_global_json(a)
+        li, ti, meta = login_info(a), token_info(a), a.meta()
+        ok_token = token_usable(ti)
+        if not li["signed_in"]:
+            (note if ok_token else bad)(f"{name}: not signed in{' (running on its 1-year token)' if ok_token else ''}. "
+                                        f"Sign in: cca login {name}")
+        elif li["expires"] and li["expires"] <= now:
+            (note if ok_token else bad)(f"{name}: sign-in ended {short_date(li['expires'])}"
+                                        f"{' (running on its 1-year token)' if ok_token else ''}. Renew: cca login {name}")
+        elif li["expires"] and li["expires"] - now < WARN_LOGIN:
+            note(f"{name}: sign-in ends {until(li['expires'])}. Renew: cca login {name}")
+        else:
+            good(f"{name}: {li['email'] or '?'}, sign-in {describe_signin(li)}")
+        if meta.get("email") and li["email"] and meta["email"].lower() != li["email"].lower():
+            bad(f"{name}: signed in as {li['email']}, but it was set up for {meta['email']}. Fix: cca login {name}")
+        default_email = login_info(Account(DEFAULT))["email"]
+        if li["email"] and default_email and li["email"].lower() == default_email.lower():
+            bad(f"{name}: signed in as your default account ({li['email']}). Fix: cca login {name}")
+        if ti:
+            mode = a.token_file.stat().st_mode & 0o777
+            if mode != 0o600:
+                os.chmod(a.token_file, 0o600)
+                note(f"{name}: tightened the token file to owner-only (was {oct(mode)}).")
+            if not ok_token:
+                bad(f"{name}: 1-year token ended {short_date(ti['expires'])}. New one: cca token {name}")
+            elif ti["expires"] and ti["expires"] - now < WARN_TOKEN:
+                note(f"{name}: 1-year token ends {until(ti['expires'])}. New one: cca token {name}")
+            else:
+                good(f"{name}: 1-year token {describe_token(ti)}" + ("" if ti.get("verified") else " (not checked)"))
+        else:
+            note(f"{name}: no 1-year token, so it stops when the sign-in ends. Make one: cca token {name}")
+        own = account_settings_diff(a)
+        if own:
+            note(f"{name}: keeps its own settings for {', '.join(sorted(own))}. To drop them: cca reset-settings {name}")
+    for r in load_config()["routes"]:
+        if not Account(r["account"]).exists():
+            bad(f"{tilde(r['path'])} is mapped to '{r['account']}', which doesn't exist. Fix: cca unmap {shlex.quote(tilde(r['path']))}")
+        elif not os.path.isdir(r["path"]):
+            note(f"{tilde(r['path'])} (mapped to '{r['account']}') no longer exists.")
+    say("")
+    say(green("All good.") if not problems else red(f"{problems} problem(s) above."))
+    return 1 if problems else 0
+
+
+ACCENT = "1;38;2;185;163;245"  # the purple of the ◆ label in the status line
+
+
+def _left(ts, short=False):
+    """'26 days left' (or '26d' for the table), '5 h left' (or '5h') under a day."""
+    left = ts - time.time()
+    if left >= DAY:
+        d = int(round(left / DAY))
+        return f"{d}d" if short else f"{d} day{'s' if d != 1 else ''} left"
+    h = max(1, int(left // 3600))
+    return f"{h}h" if short else f"{h} h left"
+
+
+def account_state(acct):
+    """A few words for the picker, and their colour."""
+    li, ti = login_info(acct), token_info(acct)
+    if login_usable(li):
+        if not li["expires"]:
+            return "signed in", "32"
+        return f"signed in · {_left(li['expires'])}", "33" if li["expires"] - time.time() < WARN_LOGIN else "32"
+    if token_usable(ti):
+        return "1-year token only", "33"
+    return ("sign-in ended" if li["signed_in"] else "not signed in"), "31"
+
+
+def _fit(segments, width):
+    """Join (text, sgr) pieces, cut to `width` cells so no line wraps."""
+    out, used = [], 0
+    for text, sgr in segments:
+        room = width - used
+        if room <= 0:
+            break
+        if len(text) > room:
+            text = text[:max(0, room - 1)] + "…"
+        used += len(text)
+        out.append(f"\033[{sgr}m{text}\033[0m" if sgr and _COLOR and text else text)
+    return "".join(out)
+
+
+class Picker:
+    """Choose an account with the arrow keys. Draws a few lines on stderr,
+    reads keys from stdin, and gives the terminal back before anything runs."""
+
+    def __init__(self, mode, current, origin=None):
+        # "start" (then run Claude), "use" (this terminal), or "carry" (where a
+        # conversation from `origin` carries on, after /account-switch)
+        self.mode, self.origin = mode, origin
+        self.names = [DEFAULT] + account_names()
+        self.sel = self.names.index(current) if current in self.names else 0
+        self.msg, self.ask, self.drawn, self.cols = None, None, 0, 0
+        self.load()
+
+    def load(self):
+        self.here = cwd_or_none()
+        try:
+            self.choice = resolve([])
+        except CcaError:
+            self.choice = None
+        cfg = load_config()
+        counts = count_sessions()
+        self.info = {}
+        for n in self.names:
+            a = Account(n)
+            li, ti = login_info(a), token_info(a)
+            state, color = account_state(a)
+            self.info[n] = {
+                "email": li["email"] or "", "org": li["org"] or "", "plan": li["plan"] or "",
+                "li": li, "ti": ti, "state": state, "color": color, "usage": plan_usage(a),
+                "running": counts.get(str(a.claude), 0),
+                "folders": [("every folder without a mapping" if r["path"] == "/" else tilde(r["path"]))
+                            for r in cfg["routes"] if r["account"] == n],
+            }
+
+    @staticmethod
+    def width():
+        try:
+            return os.get_terminal_size(2).columns
+        except OSError:
+            return 80
+
+    def lines(self, width):
+        w = width - 1
+        here = tilde(self.here) if self.here else "?"
+        title = {"use": "Choose the Claude account for this terminal",
+                 "carry": f"Carry the conversation on to which account? (it was on '{self.origin}')"
+                 }.get(self.mode, f"Claude account for {here}")
+        out = [_fit([("  ", ""), (title, "1")], w), ""]
+        name_w = max(len(shown(n)) for n in self.names)
+        if self.mode == "carry":
+            mine, mark = self.origin, "   ← it was here"
+        else:
+            mine, mark = (self.choice.name if self.choice and self.choice.kind == "account" else None), "   ← here"
+        usage = {n: usage_segments(self.info[n]["usage"]) for n in self.names}
+        usage_w = max(sum(len(t) for t, _ in segs) for segs in usage.values())
+        state_w = max(len(i["state"]) + (len(f" · {i['running']} running") if i["running"] else 0)
+                      for i in self.info.values())
+        room = w - (7 + name_w + 2 + usage_w + 4 + state_w + (len(mark) if mine else 0))
+        mail_w = min(30, max([len(i["email"]) for i in self.info.values()] + [5]), max(room, 0))
+        if mail_w < 12:
+            mail_w = 0  # too narrow: the email shows in the details below instead
+        for i, n in enumerate(self.names):
+            info, on = self.info[n], i == self.sel
+            mail = info["email"] or "—"
+            mail = mail if len(mail) <= mail_w else mail[:mail_w - 1] + "…"
+            segs = [(" ❯ " if on else "   ", ACCENT if on else ""), (f"{i + 1} " if i < 9 else "  ", "2"),
+                    ("◆ ", ACCENT), (shown(n).ljust(name_w), "1" if on else ""), ("  ", "")]
+            segs += usage[n] + [(" " * (usage_w - sum(len(t) for t, _ in usage[n])) + "  ", "")]
+            if mail_w:
+                segs += [(mail.ljust(mail_w), "2"), ("  ", "")]
+            segs.append((info["state"], info["color"]))
+            if info["running"]:
+                segs.append((f" · {info['running']} running", "2"))
+            if n == mine:
+                segs.append((mark, ACCENT))
+            out.append(_fit(segs, w))
+        out.append("")
+        n = self.names[self.sel]
+        info = self.info[n]
+        who = " · ".join(x for x in (info["email"], info["org"], info["plan"]) if x) or "no sign-in yet"
+        li, ti = info["li"], info["ti"]
+        if li["signed_in"] and li["expires"]:
+            signin = (f"sign-in until {short_date(li['expires'])} ({_left(li['expires'])})"
+                      if li["expires"] > time.time() else f"sign-in ended {short_date(li['expires'])}")
+        else:
+            signin = "signed in" if li["signed_in"] else "not signed in"
+        if n == DEFAULT:
+            token = "your own ~/.claude"
+        elif ti:
+            token = (f"1-year token until {short_date(ti['expires'])}" if token_usable(ti)
+                     else f"1-year token ended {short_date(ti['expires'])}")
+        else:
+            token = "no 1-year token"
+        where = ("plain `claude` uses it in " + ", ".join(info["folders"])) if info["folders"] else (
+            "plain `claude` uses it where no folder is mapped" if n == DEFAULT else "not mapped to a folder")
+        if self.mode != "carry" and n == mine and self.choice.why:
+            where += f" · here because: {self.choice.why}"
+        out += [_fit([("     ", ""), (who, "2")], w), _fit([("     ", ""), (usage_details(info["usage"]), "2")], w),
+                _fit([("     ", ""), (f"{signin} · {token}", "2")], w), _fit([("     ", ""), (where, "2")], w), ""]
+        if self.ask:
+            out.append(_fit([("  ", ""), (self.ask[0], "33")], w))
+        elif self.msg:
+            out.append(_fit([("  ", ""), self.msg], w))
+        if self.mode == "use":
+            keys = [("enter", "use in this terminal"), ("q", "cancel")]
+        elif self.mode == "carry":
+            keys = [("enter", "carry on there"), ("l", "sign in"), ("q", f"back to '{self.origin}'")]
+        else:
+            keys = [("enter", "start"), ("c", "continue last chat"), ("r", "resume a chat"),
+                    ("m", "always here"), ("l", "sign in"), ("q", "quit")]
+        line, used = [("  ", "")], 2
+        for k, label in keys:  # as many lines as the width needs
+            size = len(k) + 1 + len(label) + 3
+            if used > 2 and used + size > w:
+                out.append(_fit(line, w))
+                line, used = [("  ", "")], 2
+            line += [(k, "1"), (f" {label}   ", "2")]
+            used += size
+        out.append(_fit(line, w))
+        return out
+
+    def draw(self):
+        self.cols = self.width()
+        lines = self.lines(self.cols)
+        up = "\r" + (f"\033[{self.drawn - 1}A" if self.drawn > 1 else "") if self.drawn else ""
+        sys.stderr.write(up + "\033[J" + "\n".join(lines))
+        sys.stderr.flush()
+        self.drawn = len(lines)
+
+    def erase(self):
+        if self.drawn:
+            sys.stderr.write("\r" + (f"\033[{self.drawn - 1}A" if self.drawn > 1 else "") + "\033[J")
+            sys.stderr.flush()
+            self.drawn = 0
+
+    @staticmethod
+    def key(fd):
+        b = os.read(fd, 1)
+        if b == b"\x1b":
+            seq = b""
+            while len(seq) < 8 and select.select([fd], [], [], 0.01 if seq else 0.05)[0]:
+                seq += os.read(fd, 1)
+                if seq[-1:].isalpha() or seq[-1:] == b"~":
+                    break
+            if not seq:
+                return "esc"
+            return {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down", b"[H": "home",
+                    b"OH": "home", b"[1~": "home", b"[F": "end", b"OF": "end", b"[4~": "end",
+                    b"[Z": "up"}.get(seq)
+        return {b"\r": "enter", b"\n": "enter", b"\t": "down", b"\x03": "quit", b"\x04": "quit",
+                b"\x10": "up", b"\x0e": "down"}.get(b) or b.decode(errors="ignore")
+
+    def map_here(self, name):
+        if not self.here:
+            self.msg = ("This folder no longer exists.", "31")
+            return
+        here = norm_dir(self.here)
+        cfg = load_config()
+        exact = next((r for r in cfg["routes"] if r["path"] == here), None)
+        others = [r for r in cfg["routes"] if r["path"] != here]
+        parent = route_for(here, others)
+        inherited = parent["account"] if parent else DEFAULT
+        if (exact["account"] if exact else inherited) == name:
+            self.msg = (f"Plain `claude` here already uses '{name}'.", "2")
+            return
+
+        def apply():
+            cfg["routes"] = others + ([] if inherited == name else [{"path": here, "account": name}])
+            save_config(cfg)
+            self.load()
+            self.msg = (f"✓ Plain `claude` in {tilde(here)} now uses '{name}'.", "32")
+
+        if exact:
+            self.ask = (f"{tilde(here)} is set to '{exact['account']}'. Switch it to '{name}'? y/n", apply)
+        elif here in (str(HOME), "/"):
+            self.ask = (f"That covers every folder under {tilde(here)} that has no mapping of its own. "
+                        f"Use '{name}' there? y/n", apply)
+        else:
+            apply()
+
+    def handle(self, key):
+        """A (name, action) result, or None to keep going."""
+        if self.ask:
+            _question, yes = self.ask
+            self.ask = None
+            if key in ("y", "Y"):
+                yes()
+            else:
+                self.msg = ("Left it as it was.", "2")
+            return None
+        self.msg = None
+        name = self.names[self.sel]
+        if key in ("up", "k"):
+            self.sel = (self.sel - 1) % len(self.names)
+        elif key in ("down", "j"):
+            self.sel = (self.sel + 1) % len(self.names)
+        elif key == "home":
+            self.sel = 0
+        elif key == "end":
+            self.sel = len(self.names) - 1
+        elif key and key.isdigit() and 1 <= int(key) <= min(9, len(self.names)):
+            self.sel = int(key) - 1
+        elif key in ("esc", "q", "quit"):
+            return (None, None)
+        elif key == "enter":
+            return (name, "use" if self.mode == "use" else "start")
+        elif self.mode == "start" and key in ("c", "r"):
+            return (name, "continue" if key == "c" else "resume")
+        elif self.mode == "start" and key == "m":
+            self.map_here(name)
+        elif self.mode in ("start", "carry") and key == "l":
+            if name == DEFAULT:
+                self.msg = ("Your default account signs in with /login in a normal `claude` session.", "33")
+            else:
+                return (name, "login")
+        return None
+
+    def run(self):
+        fd = 0
+        old = termios.tcgetattr(fd)
+        raw = termios.tcgetattr(fd)
+        raw[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
+        raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, raw)
+            sys.stderr.write("\033[?25l")
+            self.draw()
+            while True:
+                if not select.select([fd], [], [], 0.25)[0]:
+                    if self.width() != self.cols:
+                        self.draw()
+                    continue
+                result = self.handle(self.key(fd))
+                if result:
+                    return result
+                self.draw()
+        finally:
+            self.erase()
+            sys.stderr.write("\033[?25h")
+            sys.stderr.flush()
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def cmd_pick(args, mode="start"):
+    """`cca`, `claude @` and `cca use`: choose an account with the arrow keys."""
+    extra = list(args)
+    if not (_tty(0) and _tty(2)):
+        die("Choosing an account needs a terminal. Start one directly: cca <name>  (or: claude @<name>)")
+    if not account_names():
+        say("No other accounts yet. Add one with: cca add <name> --email <their email>")
+        return 1
+    try:
+        current = resolve([]).name
+    except CcaError:
+        current = None
+    while True:
+        name, action = Picker(mode, current).run()
+        if not name:
+            return 130
+        current = name
+        if action == "login":
+            acct = Account(name)
+            prepare(acct)
+            renew(acct)
+            continue
+        if action == "use":
+            print(name)
+            return 0
+        lead = {"continue": ["--continue"], "resume": ["--resume"]}.get(action, [])
+        launch(Account(name), lead + extra)
+
+
+HELP = """cca: use several Claude accounts with Claude Code, side by side.
+
+Switch
+  cca                         pick an account with the arrow keys, start Claude here
+  claude @acme [options]      Claude as acme, this once (claude @acme -c continues)
+  claude @                    pick an account, then start Claude
+  cca use acme                this terminal uses acme for plain `claude`
+  cca use                     pick the account for this terminal
+  cca use --off               this terminal follows folder mappings again
+  cca map acme [folder]       plain `claude` in that folder always uses acme
+  cca unmap [folder]          remove a folder mapping
+  cca global acme             acme in every folder without a mapping (--off: undo)
+  cca which [folder]          which account plain `claude` uses there, and why
+
+Inside Claude (they run on this computer, so they work at a limit too)
+  /account-switch [name]      carry this conversation on to another account
+  /accounts                   every account, and how much limit each has left
+  /account-map [name|--off]   always use an account in this project
+  /account-global [name|--off]  the account for every project without a mapping
+  /account-use [name|--off]   this terminal's account once this session ends
+  /account-login [name]       renew a sign-in, then carry on
+  /account-add <name> [email] add an account, then carry on
+  /account-rename <name> <new>  rename an account
+  ! cca switch <name>         the same switch, if a client's policy hides those
+
+Accounts
+  cca add <name> --email E    add an account: sign in once, then a 1-year token
+  cca ls                      accounts, limits left, when sign-ins and tokens end
+  cca usage [--json]          just the limits left (--json for desktop widgets)
+  cca login <name>            renew the sign-in, in that account's own browser
+  cca token <name> [--paste]  make a new 1-year token
+  cca browser <name> [url]    open claude.ai in that account's own browser
+  cca <name> [options]        start Claude as that account (cca acme -c)
+  cca doctor                  check every account and repair what it can
+  cca reset-settings <name>   drop settings an account changed for itself
+  cca rename <name> <new>     rename an account (default too: only its name changes)
+  cca rm <name>               delete an account from this computer
+  cca setup-shell [--remove]  turn on plain `claude` by folder, @name, cca use
+
+Plain `claude` uses, in order: @name, this terminal's `cca use`, the folder's
+mapping, the global account (cca global), then your default account
+(~/.claude). Inside a running Claude session it stays on that session's
+account. `command claude` always skips cca.
+
+History, /resume and memory are shared, so /account-switch (or `claude @other
+-c` from a terminal) carries a conversation on to another account: the session
+closes and reopens there, same conversation.
+
+A sign-in lasts about a month. The 1-year token keeps an account working after
+that (chats only: Claude in Chrome and claude.ai connectors need the sign-in).
+"""
+
+
+def main(argv):
+    cmd, rest = (argv[0], argv[1:]) if argv else ("", [])
+    if cmd in ("-h", "--help", "help"):
+        print(HELP, end="")
+        return 0
+    if cmd in ("-V", "--version", "version"):
+        print(f"cca {VERSION}")
+        return 0
+    try:
+        if cmd != "usage":
+            install_helpers()  # keeps the shell snippet and helpers in step with this version
+    except OSError:
+        pass
+    if not argv:
+        return cmd_pick(argv)
+    table = {
+        "run": cmd_run, "add": cmd_add, "login": cmd_login, "token": cmd_token,
+        "ls": cmd_ls, "list": cmd_ls, "status": cmd_ls, "map": cmd_map, "unmap": cmd_unmap,
+        "which": cmd_which, "use": cmd_use, "pick": cmd_pick, "global": cmd_global, "rename": cmd_rename, "switch": cmd_switch,
+        "browser": cmd_browser, "doctor": cmd_doctor, "rm": cmd_rm, "remove": cmd_rm,
+        "reset-settings": cmd_reset_settings, "setup-shell": cmd_setup_shell, "shell-init": cmd_shell_init,
+        "slash": cmd_slash, "carry-on": cmd_carry_on, "usage": cmd_usage,
+    }
+    if cmd in table:
+        return table[cmd](rest) or 0
+    if cmd.startswith("@"):
+        return run_auto(argv) or 0
+    if canon(cmd) == DEFAULT or (NAME_RE.match(cmd) and Account(cmd).exists()):
+        return cmd_run([cmd, *rest]) or 0
+    near = did_you_mean(cmd, sorted(c for c in COMMANDS if c not in ("slash", "carry-on", "shell-init"))
+                        + [shown(n) for n in [DEFAULT] + account_names()])
+    die(f"'{cmd}' isn't a command or an account." + (f" Did you mean `cca {near[0]}`?" if near else "")
+        + " See `cca help`.")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except CcaError as e:
+        say(red("cca: ") + str(e))
+        sys.exit(1)
+    except KeyboardInterrupt:
+        say("")
+        sys.exit(130)
+    except Exception as e:  # noqa: BLE001 - a bug in cca must not leave plain `claude` stuck
+        if sys.argv[1:3] == ["run", "--auto"] or sys.argv[1:2] and sys.argv[1].startswith("@"):
+            say(red("cca: ") + f"something went wrong ({type(e).__name__}: {e}).")
+            say("  Start Claude without cca meanwhile: command claude    (cca doctor may say more)")
+            sys.exit(1)
+        raise
