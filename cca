@@ -889,8 +889,6 @@ def exec_claude(args, env):
         finally:
             forget_session(proc.pid)
         sys.exit(code)
-    if not HAS_PROC:
-        note_session(os.getpid(), cfg)   # exec keeps the process: this pid becomes Claude
     os.execve(binary, ["claude", *args], env)
 
 
@@ -1704,11 +1702,11 @@ def _proc_pids():
             yield p
 
 
-# Without /proc (macOS, Windows) another process's environment can't be read,
-# so cca notes each session it starts in ~/.claude-accounts/run/sessions.
+# macOS shows a process's environment through `ps -E`. Windows doesn't, so there
+# cca notes each session it starts in ~/.claude-accounts/sessions.
 
 def _sessions_dir():
-    return CCA_HOME / "run" / "sessions"
+    return CCA_HOME / "sessions"
 
 
 def note_session(pid, config_dir):
@@ -1814,9 +1812,40 @@ def _noted_sessions():
     return counts
 
 
+def _mac_sessions(raw):
+    """Running `claude` processes per config folder, from `ps -E` (your own
+    processes show their environment there)."""
+    try:
+        out = subprocess.run(["ps", "-Aww", "-E", "-o", "command="], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    counts = {}
+    for line in out.splitlines():
+        words = line.split()
+        if not words:
+            continue
+        # the native binary, or a script run by node or python (the tests' fake)
+        prog = [os.path.basename(w) for w in words[:2]]
+        if "claude" not in prog:
+            continue
+        cfg = str(DEFAULT_DIR)
+        m = re.search(r" CLAUDE_CONFIG_DIR=(\S+)", line)
+        if m:
+            cfg = m.group(1)
+        if not raw:
+            acct_dir = Path(cfg).parent
+            if acct_dir.parent == CCA_HOME / "accounts" and _link_target(acct_dir):
+                cfg = str(acct_dir.parent / _link_target(acct_dir) / "claude")
+        counts[cfg] = counts.get(cfg, 0) + 1
+    return counts
+
+
 def count_sessions(raw=False):
     """Running `claude` processes per config folder. A session started before
     its account was renamed counts for the new name, unless `raw`."""
+    if IS_MAC:
+        return _mac_sessions(raw)
     if not HAS_PROC:
         counts = {}
         for cfg, n in _noted_sessions().items():
@@ -1885,8 +1914,19 @@ def browser_pids(acct):
     if IS_WIN:
         return pids   # Windows: the window is left for you to close
     if not HAS_PROC:
+        # Chrome names its pid in the profile's SingletonLock; lsof confirms it has the profile open
+        try:
+            pid = int(os.readlink(acct.browser_dir / "SingletonLock").rsplit("-", 1)[1])
+            r = subprocess.run(["lsof", "-a", "-p", str(pid), "-Fn"], capture_output=True, text=True, timeout=10)
+            real = os.path.realpath(acct.browser_dir)
+            if any(l[1:].startswith((real + "/", str(acct.browser_dir) + "/")) for l in r.stdout.splitlines()):
+                pids.append(pid)
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            pass
         want, firefox = f"--user-data-dir={acct.browser_dir}", str(acct.dir / "browser-firefox")
         for pid, cmd in _proc_args_all().items():
+            if pid in pids:
+                continue
             if (want in cmd and "--type=" not in cmd) or (firefox in cmd and "-profile" in cmd):
                 pids.append(pid)
         return pids

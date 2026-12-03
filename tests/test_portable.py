@@ -205,7 +205,7 @@ class PlatformTests(unittest.TestCase):
         self.assertTrue((src_dir / "new").is_dir())   # unlinking never touches what it pointed at
 
     def test_sessions_noted_and_counted_without_proc(self):
-        self.m.HAS_PROC = False
+        self.m.HAS_PROC, self.m.IS_MAC = False, False   # Windows' way
         child = subprocess.Popen([PY, "-c", "import time; time.sleep(30)"])
         try:
             self.m.note_session(child.pid, self.root / "acct" / "claude")

@@ -1038,7 +1038,8 @@ claude --three
     def pick(self, steps, *args, cwd=None):
         sb = self.sb
         argv = [PY, str(CCA), *args]
-        return run_pty(argv, sb.env(), str(cwd or self.free), steps=steps, timeout=30)
+        # wide, so long temp paths (macOS: /private/var/folders/…) aren't cut short
+        return run_pty(argv, sb.env(), str(cwd or self.free), steps=steps, timeout=30, cols=220)
 
     def test_picker_arrow_down_and_enter(self):
         # rows: default, acme, globex; this folder uses default, so it starts there
