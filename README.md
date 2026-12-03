@@ -5,7 +5,8 @@ from one account to another without logging out.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.9+, standard library only](https://img.shields.io/badge/python-3.9%2B%20stdlib-informational)
-![Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
+![Linux · macOS · Windows](https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey)
+[![tests](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml/badge.svg)](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml)
 ![Tests: 103](https://img.shields.io/badge/tests-103%20passing-brightgreen)
 
 ![/account-switch moves a running conversation from acme to globex: same history, other account](docs/img/switch.webp)
@@ -34,7 +35,7 @@ place. `cca` fixes that:
 - **A sign-in that lasts.** Each account can get a 1-year token, and each one
   has its own browser profile, so renewing a sign-in is usually one click.
 
-One Python file, standard library only. Linux, zsh or bash.
+One Python file, standard library only. Linux and macOS (zsh or bash), and Windows (PowerShell).
 
 ![cca ls: every account with its limits left, email, sign-in, 1-year token and folders](docs/img/ls.png)
 
@@ -57,15 +58,37 @@ its own `CLAUDE_CONFIG_DIR` and shares the rest:
 
 ## Install
 
+**Linux and macOS**
+
 ```sh
 git clone https://github.com/VicegerentPrince/claude-code-accounts.git ~/.local/share/claude-code-accounts
-ln -s ~/.local/share/claude-code-accounts/cca ~/.local/bin/cca
+mkdir -p ~/.local/bin && ln -s ~/.local/share/claude-code-accounts/cca ~/.local/bin/cca
 cca setup-shell     # one line in ~/.zshrc or ~/.bashrc (with a backup), and the / commands
 ```
 
-Open a new terminal. `cca setup-shell --remove` takes it out again.
-Needs Claude Code, Python 3.9+, and Chrome or Chromium for signing in.
-`git pull` updates it.
+**Windows** (PowerShell, with [Git for Windows](https://git-scm.com/download/win), which Claude Code needs anyway)
+
+```powershell
+git clone https://github.com/VicegerentPrince/claude-code-accounts.git $HOME\.claude-code-accounts
+python $HOME\.claude-code-accounts\cca setup-shell   # your PowerShell profile, PATH, and the / commands
+```
+
+Open a new terminal. `cca setup-shell --remove` takes it out again; `git pull`
+updates it. Needs Claude Code and Python 3.9+, and for signing in each account
+in its own browser profile: Chrome, Chromium, Brave, Edge or Firefox.
+
+### What differs by system
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Accounts, folders, `/account-switch`, limits | ✓ | ✓ | ✓ |
+| Shell | zsh, bash | zsh, bash | PowerShell 5.1 and 7 |
+| Where Claude keeps a sign-in | file | Keychain (cca reads it with `security`; allow it once per account) | file |
+| Sign-in links open in the account's own browser profile | ✓ | ✓ | `cca browser <name>` opens that profile; links Claude opens go to your normal browser |
+| 1-year token | read off the screen | read off the screen | Claude shows it and you paste it |
+| Shared folders | symbolic links | symbolic links | symbolic links with Developer Mode; otherwise junctions and hard links (no admin needed) |
+
+The test suite runs on all three on every push (the badge at the top).
 
 ## Add a client's account
 
@@ -436,8 +459,9 @@ terminal. Nothing in them is a real account or a real conversation.
   profile, `/accounts` and `/account-switch` work through both the mod and the
   command files, the conversation reopens on the other account, and the
   folder's trust comes along. Run it after a Claude Code upgrade.
-- macOS isn't supported yet (cca reads `/proc` and uses Linux paths).
-  Pull requests welcome.
+- macOS and Windows: the unit tests pass on both in CI (`tests/test_portable.py`
+  runs the same on all three systems). Daily use so far is on Linux, so
+  reports from Mac and Windows users are very welcome.
 
 ## FAQ
 
