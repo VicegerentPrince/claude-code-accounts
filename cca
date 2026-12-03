@@ -910,7 +910,11 @@ own=${CCA_FORCE_PROFILE-}
 case "$host" in
   claude.ai|*.claude.ai|claude.com|*.claude.com|anthropic.com|*.anthropic.com) own=1 ;;
 esac
-if [ -n "$own" ] && [ -n "$acct_dir" ] && [ -d "$acct_dir" ] && [ "$(uname -s)" = Darwin ]; then
+detach() {   # start a browser that outlives this script (setsid isn't on macOS)
+  if command -v setsid >/dev/null 2>&1; then setsid -f "$@" </dev/null >/dev/null 2>&1
+  else nohup "$@" </dev/null >/dev/null 2>&1 & fi
+}
+if [ -n "$own" ] && [ -n "$acct_dir" ] && [ -d "$acct_dir" ] && [ -z "${CCA_CHROME-}" ] && [ "$(uname -s)" = Darwin ]; then
   # macOS: the apps by name; `open -n` starts one with the account's own profile
   while IFS= read -r app; do
     if [ -n "$app" ] && open -Ra "$app" >/dev/null 2>&1; then
@@ -934,20 +938,20 @@ fi
 if [ -n "$own" ] && [ -n "$acct_dir" ] && [ -d "$acct_dir" ]; then
   for b in ${CCA_CHROME:-google-chrome google-chrome-stable chromium chromium-browser brave-browser}; do
     if command -v "$b" >/dev/null 2>&1; then
-      setsid -f "$b" --user-data-dir="$acct_dir/browser" --no-first-run --no-default-browser-check "$url" </dev/null >/dev/null 2>&1
+      detach "$b" --user-data-dir="$acct_dir/browser" --no-first-run --no-default-browser-check "$url"
       exit 0
     fi
   done
   if command -v firefox >/dev/null 2>&1; then
     mkdir -p -- "$acct_dir/browser-firefox"
-    setsid -f firefox --profile "$acct_dir/browser-firefox" "$url" </dev/null >/dev/null 2>&1
+    detach firefox --profile "$acct_dir/browser-firefox" "$url"
     exit 0
   fi
   echo "cca: no Chrome, Chromium, Brave or Firefox found. Open this link yourself: $url" >&2
   exit 1
 fi
 unset BROWSER
-if [ "$(uname -s)" = Darwin ]; then exec open "$url"; fi
+if ! command -v xdg-open >/dev/null 2>&1 && [ "$(uname -s)" = Darwin ]; then exec open "$url"; fi
 exec xdg-open "$url"
 """
 
