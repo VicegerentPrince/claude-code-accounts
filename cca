@@ -1917,7 +1917,7 @@ def browser_pids(acct):
         # Chrome names its pid in the profile's SingletonLock; lsof confirms it has the profile open
         try:
             pid = int(os.readlink(acct.browser_dir / "SingletonLock").rsplit("-", 1)[1])
-            r = subprocess.run(["lsof", "-a", "-p", str(pid), "-Fn"], capture_output=True, text=True, timeout=10)
+            r = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-a", "-p", str(pid), "-Fn"], capture_output=True, text=True, timeout=10)
             real = os.path.realpath(acct.browser_dir)
             if any(l[1:].startswith((real + "/", str(acct.browser_dir) + "/")) for l in r.stdout.splitlines()):
                 pids.append(pid)
