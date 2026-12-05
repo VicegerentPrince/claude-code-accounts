@@ -3160,6 +3160,15 @@ def cmd_switch(args):
     then = opt.get("--then", CARRY_PROMPT)
     if not carry_prompt_ok(then):
         die(f"--then takes a plain message: not starting with '-', at most {CARRY_PROMPT_MAX} characters.")
+    if pos:
+        # Claude runs this, often with nobody at the terminal: an account that would stop to ask for a
+        # sign-in is refused here, while this session is still open to choose another.
+        acct = get_account(pos[0])
+        if not acct.is_default:
+            try:
+                choose_auth(acct)
+            except NeedsSignIn as e:
+                die(f"Not switching, so this session stays open: {e.why}. Renew it with: cca login {acct.name}")
     return handoff("switch", pos[0] if pos else None, confirmed=bool(opt.get("--yes")), prompt=then)
 
 
@@ -3169,6 +3178,35 @@ def resume_args(acct, sid):
         return ["--resume", sid]
     say(dim("  The conversation had no messages yet, so this starts a new one."))
     return []
+
+
+CARRY_MODES = ("acceptEdits", "auto", "plan", "dontAsk")
+
+
+def session_mode(acct, sid):
+    """The permission mode the conversation was last in, from its transcript, so it carries on in the
+    same one (auto mode included): `--resume` alone starts in the default mode, and a session that asks
+    before every command waits for someone. bypassPermissions isn't carried: it asks before it starts."""
+    if not SESSION_ID_RE.match(sid):
+        return None
+    for p in (acct.claude / "projects").glob(f"*/{sid}.jsonl"):
+        try:
+            with open(p, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 512 * 1024))
+                tail = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        found = re.findall(r'"permissionMode"\s*:\s*"([A-Za-z]+)"', tail)
+        return found[-1] if found and found[-1] in CARRY_MODES else None
+    return None
+
+
+def carried_args(acct, sid, prompt=""):
+    """What the conversation is reopened with: --resume, its permission mode, its first message."""
+    args = resume_args(acct, sid)
+    mode = session_mode(acct, sid) if args else None
+    return args + (["--permission-mode", mode] if mode else []) + ([prompt] if prompt else [])
 
 
 def trusting_key(projects, folder):
@@ -3276,11 +3314,13 @@ def cmd_carry_on(args):
         return 0  # stale or not for this terminal
     sid, frm, action, name = req["session"], req["from"], req["action"], req.get("account")
     prompt = req.get("prompt") if carry_prompt_ok(req.get("prompt")) else ""
+    failed = None
     try:
         if action == "switch":
             if not name:
                 name = carry_pick(frm)
             elif not req.get("confirmed") and not confirm_carry(frm, name):
+                failed = f"you were asked in the terminal and answered no to moving it to '{name}'"
                 name = None
             if name and name != frm:
                 acct = get_account(name)
@@ -3294,7 +3334,8 @@ def cmd_carry_on(args):
                 if asks:
                     say(dim(f"  '{name}' hasn't trusted this folder yet, so Claude asks first. Answer yes."))
                     say(dim(f"  If it exits instead, this brings the conversation back: claude @{frm} --resume {sid}"))
-                launch(acct, resume_args(acct, sid) + ([prompt] if prompt else []), why=f"carried on from '{frm}'")
+                failed = f"'{name}' couldn't start"
+                launch(acct, carried_args(acct, sid, prompt), why=f"carried on from '{frm}'")
         elif action == "login":
             acct = get_account(name)
             prepare(acct)
@@ -3303,21 +3344,27 @@ def cmd_carry_on(args):
             cmd_add([name] + (["--email", req["email"]] if req.get("email") else []))
     except CcaError as e:
         say(red("cca: ") + str(e))
+        failed = f"{failed or 'it failed'}: {e}"
     except KeyboardInterrupt:
         say("")
         say(f"Stopped. The conversation is saved: claude @{frm} --resume {sid}")
         return 130
     except Exception as e:  # noqa: BLE001 - whatever broke, the conversation goes back where it was
         say(red("cca: ") + f"something went wrong ({type(e).__name__}: {e}).")
-    return reopen(frm, sid)
+        failed = f"something went wrong ({type(e).__name__}: {e})"
+    # A switch Claude ran (it left a first message) and that didn't happen: the conversation goes back
+    # with a message that says so, so Claude chooses again instead of waiting for someone to type.
+    note = (f"The account switch didn't happen ({failed}). This conversation is still on '{frm}'. "
+            "Choose another account or carry on here.") if prompt and failed and action == "switch" else ""
+    return reopen(frm, sid, note[:CARRY_PROMPT_MAX])
 
 
-def reopen(frm, sid):
-    """Back to the conversation on the account it was on."""
+def reopen(frm, sid, prompt=""):
+    """Back to the conversation on the account it was on (with a first message, if any)."""
     try:
         acct = get_account(frm)
         say(dim("▸ ") + f"Back to the conversation on '{frm}'.")
-        launch(acct, resume_args(acct, sid), why="where it was")
+        launch(acct, carried_args(acct, sid, prompt if carry_prompt_ok(prompt) else ""), why="where it was")
     except CcaError as e:
         say(red("cca: ") + str(e))
     except KeyboardInterrupt:

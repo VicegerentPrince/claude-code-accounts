@@ -1372,10 +1372,32 @@ class CarryOnTests(unittest.TestCase):
     def test_an_account_that_cant_start_sends_it_back(self):
         p = self.sb.acct("globex") / "claude" / ".credentials.json"
         p.unlink()  # globex isn't signed in, and has no token
-        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes")
+        cmd = f"zsh -f -c 'source {self.snippet}; cca slash account-switch globex'"  # typed by a person
+        code, out = self.zsh("claude @acme", FAKE_RUN=cmd)
         sid = self.sessions()[0][2]
         self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("acme", ["--resume", sid])], out)
         self.assertIn("'globex' isn't signed in", out)
+
+    def test_cca_switch_refuses_an_account_that_cant_start_and_the_session_stays_open(self):
+        # Claude runs `cca switch`, often with nobody at the terminal to answer a sign-in question
+        p = self.sb.acct("globex") / "claude" / ".credentials.json"
+        p.unlink()
+        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes", FAKE_AFTER_RUN="0")
+        self.assertIn("Not switching, so this session stays open: 'globex' isn't signed in", self.ran())
+        self.assertEqual([x[0] for x in self.sessions()], ["acme"], out)  # nothing closed
+
+    def test_the_conversation_keeps_its_permission_mode(self):
+        # --resume alone starts in the default mode, which asks before every command
+        add = (r"""printf '{"permissionMode":"auto"}\n' >> """
+               r""""$CLAUDE_CONFIG_DIR/projects/-fake-project/$CLAUDE_CODE_SESSION_ID.jsonl"; """)
+        code, out = self.zsh("claude @acme", FAKE_RUN=add + "cca switch globex --yes --then 'Go on.'")
+        sid = self.sessions()[0][2]
+        self.assertEqual(self.sessions()[1][:2], ("globex", ["--resume", sid, "--permission-mode", "auto", "Go on."]),
+                         out)
+        self.once.unlink()  # bypassPermissions asks before it starts, so it isn't carried
+        add = add.replace("auto", "bypassPermissions")
+        code, out = self.zsh("claude @acme", FAKE_RUN=add + "cca switch globex --yes --then 'Go on.'")
+        self.assertEqual(self.sessions()[3][:2], ("globex", ["--resume", self.sessions()[2][2], "Go on."]), out)
 
     def test_no_messages_yet_starts_fresh_there(self):
         code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes", FAKE_TRANSCRIPT=None)
@@ -1404,7 +1426,12 @@ class CarryOnTests(unittest.TestCase):
                              FAKE_RUN="cca switch globex")
         self.assertIn("'globex' (Globex Inc)?", out)
         sid = self.sessions()[0][2]
-        self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("acme", ["--resume", sid])], out)
+        (a, a_args), (b, b_args) = [x[:2] for x in self.sessions()]
+        self.assertEqual((a, a_args, b, b_args[:2]), ("acme", [], "acme", ["--resume", sid]), out)
+        # Claude ran it, so the conversation comes back saying the switch didn't happen, and why
+        self.assertEqual(len(b_args), 3, out)
+        self.assertIn("The account switch didn't happen", b_args[2])
+        self.assertIn("answered no to moving it to 'globex'", b_args[2])
 
     def test_the_same_organisation_doesnt_ask(self):
         code, out = self.zsh("claude @acme", steps=[], FAKE_RUN="cca switch globex")  # a terminal, to ask in

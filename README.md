@@ -249,6 +249,13 @@ Good to know:
   without anyone typing. `--then "<message>"` says something more specific,
   and `--then ""` sends nothing. `/account-switch`, which you type, sends
   nothing: the conversation waits for you as before.
+- **The conversation keeps its permission mode** (auto mode, say), read from
+  its history: `--resume` alone would start in the default mode, which asks
+  before every command. Bypass mode isn't carried, since it asks first.
+- **Nothing waits on a question when Claude switches.** `cca switch` refuses an
+  account that would ask for a sign-in before it closes anything, so the
+  session stays open to pick another. If the move fails anyway, the
+  conversation reopens where it was with a message saying why.
 - **Don't switch with `/login` any more.** It overwrites the saved sign-in of
   whichever account the session is on, which brings the codes back. Use
   `/account-switch`, and `/account-login` to renew.
