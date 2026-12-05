@@ -112,11 +112,21 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{40,1024}")
 SESSION_ID_RE = re.compile(r"^[0-9a-fA-F][0-9a-fA-F-]{7,63}$")
 CARRY_MAX_AGE = 120           # a note to carry a conversation on is acted on only this fresh
 CARRY_PROMPT_MAX = 4000       # the first message a carried-on session gets (`cca switch --then`)
-# `cca switch` is what Claude itself runs: the session it carries on to starts
-# with this message, so the work goes on without anyone typing (Muneeb, 6 Dec
-# 2026: "when I do write Y and then hit enter, you still do not continue").
-CARRY_PROMPT = ("This conversation just moved to another Claude account (cca switch). "
+# The session a conversation carries on to starts with this message, after
+# `cca switch` and /account-switch alike, so the work goes on without anyone
+# typing: `claude --resume <id> "<message>"` sends it as the first prompt
+# (Muneeb, 6 Dec 2026: "when I do write Y and then hit enter, you still do not
+# continue"). {frm} and {to} are account names.
+CARRY_PROMPT = ("This conversation just moved from Claude account '{frm}' to '{to}'. "
                 "Carry on where you left off.")
+# A question on the way (another organisation, which account, sign in now?)
+# waits this long after `cca switch`, which Claude runs, maybe with nobody at
+# the terminal; then it takes the answer that keeps the conversation where it
+# was. /account-switch, which a person types, waits for them.
+try:
+    CARRY_WAIT = max(1, min(600, int(os.environ.get("CCA_CARRY_WAIT") or 60)))
+except ValueError:
+    CARRY_WAIT = 60
 DAY = 86400
 LOGIN_MARGIN = 10 * 60        # treat a sign-in this close to its end as ended
 WARN_LOGIN = 7 * DAY          # warn this long before a sign-in ends
@@ -246,19 +256,49 @@ def parse_iso(s):
         return None
 
 
-def confirm(question, default=False):
-    """Ask on the terminal (the question goes to stderr, so stdout stays clean)."""
+def confirm(question, default=False, wait=0):
+    """Ask on the terminal (the question goes to stderr, so stdout stays clean).
+    With `wait`, no answer within that many seconds counts as no, and gives
+    None (falsy, so callers can tell it from a typed no)."""
     if not _tty(0):
         return default
     hint = "[Y/n]" if default else "[y/N]"
+    if wait:
+        hint += f" (no answer in {wait} s: no)"
     sys.stderr.write(f"{question} {hint} ")
     sys.stderr.flush()
-    line = sys.stdin.readline()
+    line = _answer_within(wait) if wait else sys.stdin.readline()
+    if line is None:
+        say("")
+        say(f"No answer in {wait} s, so no.")
+        return None
     if not line:
         say("")
         return default
     answer = line.strip().lower()
     return default if not answer else answer in ("y", "yes")
+
+
+def _answer_within(seconds):
+    """A line typed on the terminal within `seconds`, or None."""
+    end = time.time() + seconds
+    if not IS_WIN:
+        if select.select([sys.stdin], [], [], seconds)[0]:   # a whole line: the terminal is in line mode
+            return sys.stdin.readline()
+        return None
+    typed = ""
+    while time.time() < end:
+        if not msvcrt.kbhit():
+            time.sleep(0.05)
+            continue
+        ch = msvcrt.getwche()
+        if ch in ("\r", "\n"):
+            sys.stderr.write("\n")
+            return typed + "\n"
+        if ch == "\x03":
+            raise KeyboardInterrupt
+        typed = typed[:-1] if ch == "\x08" else typed + ch
+    return None
 
 
 # ------------------------------------------------------------------ files
@@ -2678,7 +2718,9 @@ def print_banner(acct, mode, li, ti, why=None):
         warn(f"'{acct.name}''s 1-year token ends {until(ti['expires'])}. Make a new one: cca token {acct.name}")
 
 
-def launch(acct, args, force=None, why=None):
+def launch(acct, args, force=None, why=None, ask=True, wait=0):
+    """Start Claude as the account. One that needs a sign-in first offers it,
+    unless `ask` is off (nobody may be there); `wait` limits that question."""
     if acct.is_default:
         exec_claude(args, default_env())
     if not acct.exists():
@@ -2687,10 +2729,13 @@ def launch(acct, args, force=None, why=None):
     try:
         mode, li, ti = choose_auth(acct, force)
     except NeedsSignIn as e:
-        if force == "token" or not (_tty(0) and _tty(2)):
+        if force == "token" or not ask or not (_tty(0) and _tty(2)):
             raise
         warn(e.why + ".")
-        if not confirm(f"Sign in to '{acct.name}' now?", default=True):
+        answer = confirm(f"Sign in to '{acct.name}' now?", default=True, wait=wait)
+        if answer is None:
+            raise  # nobody answered: as if nobody had been there to ask
+        if not answer:
             die(f"Not started. Sign in when you're ready: cca login {acct.name}")
         if not renew(acct):
             die(f"'{acct.name}' isn't signed in, so it can't start.")
@@ -3044,8 +3089,11 @@ def cmd_use(args):
 # same terminal: cca leaves a note in ~/.claude-accounts/run/<shell pid>.json,
 # ends the session (SIGTERM: Claude Code shuts down cleanly and saves the
 # conversation), and the shell function, which started that session, runs
-# `cca carry-on`. That starts the other account with --resume <session id>;
-# history is shared, so it's the same conversation, same session id.
+# `cca carry-on`. That starts the other account with --resume <session id>
+# and a first message (CARRY_PROMPT), which Claude Code sends as the first
+# prompt, so Claude carries on without anyone typing. History is shared, so
+# it's the same conversation, same session id. When Claude itself runs the
+# switch, nobody may be at the terminal: see cmd_switch and cmd_carry_on.
 
 class Session:
     """The Claude session cca was called from (its tool shell, or the mod)."""
@@ -3098,11 +3146,15 @@ def run_dir():
     return d
 
 
-def handoff(action, name=None, confirmed=False, email=None, prompt=None):
+def handoff(action, name=None, confirmed=False, email=None, prompt=None, wait=0):
     """Close this session and carry its conversation on in the terminal that
     started it: on another account ("switch"; no name = choose there), or back
-    on this one after a sign-in ("login") or a new account ("add"). `prompt`, if
-    given, is the first message the carried-on session gets."""
+    on this one after a sign-in ("login") or a new account ("add").
+
+    `prompt` is the first message the carried-on session gets: None for the
+    usual one (CARRY_PROMPT), "" for none. `wait` (set by `cca switch`, which
+    Claude runs, maybe with nobody at the terminal) limits each question on the
+    way; 0 waits as long as it takes."""
     sess = Session()
     if not sess.inside:
         die("That's for inside a Claude session (/account-switch there). In a terminal: claude @<name> -c")
@@ -3134,7 +3186,8 @@ def handoff(action, name=None, confirmed=False, email=None, prompt=None):
         return 1
     write_json(run_dir() / f"{shell}.json", {
         "v": 1, "action": action, "account": name, "email": email, "confirmed": bool(confirmed),
-        "prompt": prompt or "", "effort": session_effort(), "session": sess.id, "from": sess.account, "claude_pid": sess.pid,
+        "prompt": prompt, "wait": int(wait), "effort": session_effort(), "session": sess.id, "from": sess.account,
+        "claude_pid": sess.pid,
         "created": time.time()})
     if action == "switch":
         say(f"Closing this session: the conversation carries on as '{name}' in a moment." if name else
@@ -3153,23 +3206,79 @@ def carry_prompt_ok(text):
 
 
 def cmd_switch(args):
+    """What Claude runs to move its own conversation (and you, as `! cca switch`,
+    where a client's policy hides the / commands), maybe with nobody at the
+    terminal. With an account named, what would need someone there (a sign-in,
+    the folder's trust question) is refused before this session closes; a
+    question that can still come up gives up after CARRY_WAIT seconds and keeps
+    the conversation where it was. --yes: you told Claude it may switch on its
+    own, so it isn't asked about another organisation either."""
     pos, opt = take_flags(args, {"--yes": False, "--then": True})
     if len(pos) > 1:
         die("Usage: cca switch [account] [--yes] [--then <message>]   "
             "(inside a Claude session; /account-switch does the same)")
-    then = opt.get("--then", CARRY_PROMPT)
-    if not carry_prompt_ok(then):
+    then = opt.get("--then")
+    if then is not None and not carry_prompt_ok(then):
         die(f"--then takes a plain message: not starting with '-', at most {CARRY_PROMPT_MAX} characters.")
+    yes = bool(opt.get("--yes"))
+    if yes and not pos:
+        die("--yes needs the account: cca switch <account> --yes   (with no account, cca asks in the terminal)")
     if pos:
         # Claude runs this, often with nobody at the terminal: an account that would stop to ask for a
-        # sign-in is refused here, while this session is still open to choose another.
+        # sign-in, or about the folder, is refused here, while this session is still open to choose another.
         acct = get_account(pos[0])
         if not acct.is_default:
             try:
                 choose_auth(acct)
             except NeedsSignIn as e:
                 die(f"Not switching, so this session stays open: {e.why}. Renew it with: cca login {acct.name}")
-    return handoff("switch", pos[0] if pos else None, confirmed=bool(opt.get("--yes")), prompt=then)
+        refuse_untrusted(acct)
+    return handoff("switch", pos[0] if pos else None, confirmed=yes, prompt=then, wait=CARRY_WAIT)
+
+
+def shell_folders(shell):
+    """The folder the conversation carries on in: the terminal shell's (read
+    on Linux; elsewhere this session's own), with this session's own path to
+    it if that goes through a link."""
+    if not HAS_PROC:
+        return here_paths()
+    try:
+        real = os.readlink(f"/proc/{int(shell)}/cwd")
+    except (OSError, ValueError):
+        return here_paths()
+    out = [real]
+    for p in here_paths():
+        try:
+            if p != real and os.path.samefile(p, real):
+                out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def refuse_untrusted(acct):
+    """Claude Code asks whether you trust a folder before it starts there, and
+    nothing can answer that for it, so a `cca switch` (maybe with nobody at the
+    terminal) that would stop at the question is refused while this session is
+    still open. Fine when the account trusts the folder already, or when
+    carry_trust will copy your trust over from this account."""
+    sess = Session()
+    shell = sess.waiting_shell() if sess.inside else None
+    if not shell or acct.name == sess.account:
+        return  # handoff says what's wrong, or that there's nothing to do
+    folders = shell_folders(shell)
+    if folder_trusted(acct, folders):
+        return
+    src = folder_trusted(Account(sess.account), folders)
+    if src and not acct.is_default and not count_sessions().get(str(acct.claude)):
+        return  # carry_trust copies it over
+    why = ("cca never writes your own ~/.claude.json" if acct.is_default and src else
+           f"cca copies it from '{sess.account}' only while none of '{acct.name}''s sessions run, and one is"
+           if src else f"there's no saved trust on '{sess.account}' to copy either")
+    here = tilde(folders[0])
+    die(f"Not switching, so this session stays open: '{acct.name}' hasn't trusted {here}, and Claude would stop "
+        f"to ask about it in the terminal before carrying on ({why}). Trust it once: claude @{acct.name} in "
+        f"{here}, answer yes, then /exit.")
 
 
 def resume_args(acct, sid):
@@ -3212,20 +3321,40 @@ def session_mode(acct, sid):
 
 def carried_args(acct, sid, prompt="", effort=""):
     """What the conversation is reopened with: --resume, its permission mode, its effort level, its
-    first message."""
+    first message. Nothing when it had no messages yet: a new conversation has nothing to carry on with."""
     args = resume_args(acct, sid)
-    mode = session_mode(acct, sid) if args else None
+    if not args:
+        return []
+    mode = session_mode(acct, sid)
     return (args + (["--permission-mode", mode] if mode else []) + (["--effort", effort] if effort in EFFORTS else [])
             + ([prompt] if prompt else []))
 
 
-def trusting_key(projects, folder):
+def git_root(folder):
+    """The top of the git repository the folder is in, found as Claude Code
+    finds it (the nearest folder with a .git folder or file), or None."""
+    p = folder
+    while True:
+        g = os.path.join(p, ".git")
+        if os.path.isdir(g) or os.path.isfile(g):
+            return p
+        up = os.path.dirname(p)
+        if up == p:
+            return None
+        p = up
+
+
+def trusting_key(projects, folder, root=None):
     """The entry in a .claude.json `projects` that trusts this folder: its own,
-    or the nearest folder above it."""
+    or the nearest folder above it. In a git repository (`root`, its top) only
+    folders from the top down count: Claude Code ignores trust given further up,
+    so a repository under a trusted / still asks (2.1.337)."""
     best = None
     for k, v in projects.items():
         if not (isinstance(k, str) and k.startswith("/") and isinstance(v, dict)
                 and v.get("hasTrustDialogAccepted") is True):
+            continue
+        if root and not (k == root or k.startswith(root.rstrip("/") + "/")):
             continue
         if folder == k or folder.startswith(k.rstrip("/") + "/"):
             if best is None or len(k) > len(best):
@@ -3246,15 +3375,16 @@ def here_paths():
 
 
 def folder_trusted(acct, folders):
+    """Claude Code starts as this account here without asking about trust."""
     g = try_json(acct.global_json, {})
     p = g.get("projects") if isinstance(g, dict) else None
-    return isinstance(p, dict) and any(trusting_key(p, f) for f in folders)
+    return isinstance(p, dict) and any(trusting_key(p, f, git_root(f)) for f in folders)
 
 
 def carry_trust(frm, to, folders):
     """You trusted this folder on the account the conversation was on, so the
     account it moves to doesn't stop to ask again. (Claude's trust question
-    answers "No, exit" to a quick Enter.) Written only while none of that
+    has "No, exit" selected, so Enter ends it.) Written only while none of that
     account's sessions run, since they rewrite the same file. Your own
     ~/.claude.json is never written."""
     if to.is_default or count_sessions().get(str(to.claude)):
@@ -3265,10 +3395,11 @@ def carry_trust(frm, to, folders):
     theirs, ours = src.get("projects"), dst.get("projects", {})
     if not (isinstance(theirs, dict) and isinstance(ours, dict)):
         return
-    if any(trusting_key(ours, f) for f in folders):
+    roots = {f: git_root(f) for f in folders}
+    if any(trusting_key(ours, f, roots[f]) for f in folders):
         return
     for f in folders:
-        key = trusting_key(theirs, f)
+        key = trusting_key(theirs, f, roots[f])
         if key:
             entry = ours.get(key) if isinstance(ours.get(key), dict) else {}
             dst["projects"] = {**ours, key: {**entry, "hasTrustDialogAccepted": True}}
@@ -3276,32 +3407,36 @@ def carry_trust(frm, to, folders):
             return
 
 
-def confirm_carry(frm, to):
+def confirm_carry(frm, to, wait=0):
     """Asked only when the person didn't choose this themselves (`cca switch`
-    run without --yes, say by Claude) and it would leave the organisation."""
+    run without --yes, say by Claude) and it would leave the organisation.
+    Enter is yes; no answer within `wait` seconds is no (None): the
+    conversation stays in its organisation unless someone says otherwise."""
     a, b = login_info(Account(frm))["org"], login_info(Account(to))["org"]
     if a and b and a == b:
         return True
     return confirm(f"Carry this conversation on to '{to}'" + (f" ({b})" if b else "")
-                   + "? Everything in it goes to that account.", default=True)
+                   + "? Everything in it goes to that account.", default=True, wait=wait)
 
 
-def carry_pick(frm):
-    """The arrow-key list: where the conversation goes. None = back where it was."""
+def carry_pick(frm, wait=0):
+    """The arrow-key list: where the conversation goes, and whether nobody
+    chose within `wait` seconds. No name = back where it was."""
     if not (_tty(0) and _tty(2)):
-        return None
+        return None, False
     current = frm
     while True:
-        name, action = Picker("carry", current, origin=frm).run()
+        picker = Picker("carry", current, origin=frm, idle=wait)
+        name, action = picker.run()
         if not name:
-            return None
+            return None, picker.timed_out
         current = name
         if action == "login":
             acct = Account(name)
             prepare(acct)
             renew(acct)
             continue
-        return name
+        return name, False
 
 
 def cmd_carry_on(args):
@@ -3323,30 +3458,49 @@ def cmd_carry_on(args):
             and req.get("action") in ("switch", "login", "add") and isinstance(req.get("from"), str)):
         return 0  # stale or not for this terminal
     sid, frm, action, name = req["session"], req["from"], req["action"], req.get("account")
-    prompt = req.get("prompt") if carry_prompt_ok(req.get("prompt")) else ""
+    raw = req.get("prompt")   # None: the usual first message; "": none (older notes: "" too)
+    prompt = None if raw is None else (raw if carry_prompt_ok(raw) else "")
     effort = req.get("effort") if req.get("effort") in EFFORTS else ""
+    w = req.get("wait")       # set by `cca switch`, which Claude runs
+    wait = w if isinstance(w, int) and not isinstance(w, bool) and 0 < w <= 600 else 0
+    # `cca switch <account>` checked the sign-in and the folder before it closed the session, and
+    # maybe nobody is at the terminal: nothing on the way stops to ask (the organisation question,
+    # asked only without --yes, gives up after `wait`)
+    alone = bool(wait and name)
     failed = None
     try:
         if action == "switch":
             if not name:
-                name = carry_pick(frm)
-            elif not req.get("confirmed") and not confirm_carry(frm, name):
-                failed = f"you were asked in the terminal and answered no to moving it to '{name}'"
-                name = None
+                name, late = carry_pick(frm, wait)
+                if not name:
+                    failed = (f"nobody chose an account in the terminal within {wait} s" if late else
+                              f"you chose to stay on '{shown(frm)}' in the terminal")
+            elif not req.get("confirmed"):
+                ok = confirm_carry(frm, name, wait)
+                if not ok:
+                    failed = (f"you were asked in the terminal and answered no to moving it to '{name}'"
+                              if ok is not None else
+                              f"moving it to '{name}', in another organisation, needs a yes in the terminal, "
+                              f"and nobody answered within {wait} s")
+                    name = None
             if name and name != frm:
                 acct = get_account(name)
-                say(dim("▸ ") + f"Carrying the conversation on to '{name}'.")
+                failed = f"'{name}' couldn't start"
                 try:
                     folders = here_paths()
                     carry_trust(get_account(frm), acct, folders)
                     asks = not folder_trusted(acct, folders)
                 except (OSError, CcaError, ValueError):
                     asks = False  # it only saves a question
+                if asks and alone:
+                    die("it hasn't trusted this folder, and Claude would stop to ask about it in the terminal")
+                say(dim("▸ ") + f"Carrying the conversation on to '{name}'.")
                 if asks:
                     say(dim(f"  '{name}' hasn't trusted this folder yet, so Claude asks first. Answer yes."))
                     say(dim(f"  If it exits instead, this brings the conversation back: claude @{frm} --resume {sid}"))
-                failed = f"'{name}' couldn't start"
-                launch(acct, carried_args(acct, sid, prompt, effort), why=f"carried on from '{frm}'")
+                first = CARRY_PROMPT.format(frm=shown(frm), to=shown(name)) if prompt is None else prompt
+                launch(acct, carried_args(acct, sid, first, effort), why=f"carried on from '{frm}'", ask=not alone,
+                       wait=wait)
         elif action == "login":
             acct = get_account(name)
             prepare(acct)
@@ -3363,19 +3517,22 @@ def cmd_carry_on(args):
     except Exception as e:  # noqa: BLE001 - whatever broke, the conversation goes back where it was
         say(red("cca: ") + f"something went wrong ({type(e).__name__}: {e}).")
         failed = f"something went wrong ({type(e).__name__}: {e})"
-    # A switch Claude ran (it left a first message) and that didn't happen: the conversation goes back
-    # with a message that says so, so Claude chooses again instead of waiting for someone to type.
-    note = (f"The account switch didn't happen ({failed}). This conversation is still on '{frm}'. "
-            "Choose another account or carry on here.") if prompt and failed and action == "switch" else ""
-    return reopen(frm, sid, note[:CARRY_PROMPT_MAX], effort)
+    # A switch Claude ran (`cca switch`) that didn't happen: the conversation goes back with a message
+    # that says so, so Claude chooses again instead of waiting for someone to type. (/account-switch,
+    # which you type, goes back quietly: you're there.)
+    note = (f"The account switch didn't happen ({failed}). This conversation is still on '{shown(frm)}'. "
+            "Choose another account or carry on here.") if wait and prompt != "" and failed and action == "switch" \
+        else ""
+    return reopen(frm, sid, note[:CARRY_PROMPT_MAX], effort, ask=not alone, wait=wait)
 
 
-def reopen(frm, sid, prompt="", effort=""):
+def reopen(frm, sid, prompt="", effort="", ask=True, wait=0):
     """Back to the conversation on the account it was on (with a first message, if any)."""
     try:
         acct = get_account(frm)
         say(dim("▸ ") + f"Back to the conversation on '{frm}'.")
-        launch(acct, carried_args(acct, sid, prompt if carry_prompt_ok(prompt) else "", effort), why="where it was")
+        launch(acct, carried_args(acct, sid, prompt if carry_prompt_ok(prompt) else "", effort), why="where it was",
+               ask=ask, wait=wait)
     except CcaError as e:
         say(red("cca: ") + str(e))
     except KeyboardInterrupt:
@@ -4146,10 +4303,11 @@ class Picker:
     """Choose an account with the arrow keys. Draws a few lines on stderr,
     reads keys from stdin, and gives the terminal back before anything runs."""
 
-    def __init__(self, mode, current, origin=None):
+    def __init__(self, mode, current, origin=None, idle=0):
         # "start" (then run Claude), "use" (this terminal), or "carry" (where a
-        # conversation from `origin` carries on, after /account-switch)
-        self.mode, self.origin = mode, origin
+        # conversation from `origin` carries on, after /account-switch). With
+        # `idle`, that many seconds without a key gives up, as q does.
+        self.mode, self.origin, self.idle, self.timed_out = mode, origin, idle, False
         self.names = [DEFAULT] + account_names()
         self.sel = self.names.index(current) if current in self.names else 0
         self.msg, self.ask, self.drawn, self.cols = None, None, 0, 0
@@ -4187,7 +4345,8 @@ class Picker:
         w = width - 1
         here = tilde(self.here) if self.here else "?"
         title = {"use": "Choose the Claude account for this terminal",
-                 "carry": f"Carry the conversation on to which account? (it was on '{self.origin}')"
+                 "carry": f"Carry the conversation on to which account? (it was on '{self.origin}'"
+                          + (f"; back there after {self.idle} s without a key)" if self.idle else ")")
                  }.get(self.mode, f"Claude account for {here}")
         out = [_fit([("  ", ""), (title, "1")], w), ""]
         name_w = max(len(shown(n)) for n in self.names)
@@ -4362,13 +4521,18 @@ class Picker:
     def run_windows(self):
         sys.stderr.write("\033[?25l")
         self.draw()
+        last = time.time()
         try:
             while True:
                 if not msvcrt.kbhit():
                     time.sleep(0.05)
+                    if self.idle and time.time() - last >= self.idle:
+                        self.timed_out = True
+                        return (None, None)
                     if self.width() != self.cols:
                         self.draw()
                     continue
+                last = time.time()
                 ch = msvcrt.getwch()
                 if ch in ("\x00", "\xe0"):   # arrows and friends come as two characters
                     key = {"H": "up", "P": "down", "G": "home", "O": "end"}.get(msvcrt.getwch())
@@ -4396,11 +4560,16 @@ class Picker:
             termios.tcsetattr(fd, termios.TCSADRAIN, raw)
             sys.stderr.write("\033[?25l")
             self.draw()
+            last = time.time()
             while True:
                 if not select.select([fd], [], [], 0.25)[0]:
+                    if self.idle and time.time() - last >= self.idle:
+                        self.timed_out = True
+                        return (None, None)
                     if self.width() != self.cols:
                         self.draw()
                     continue
+                last = time.time()
                 result = self.handle(self.key(fd))
                 if result:
                     return result
@@ -4465,8 +4634,10 @@ Inside Claude (they run on this computer, so they work at a limit too)
   /account-add <name> [email] add an account, then carry on
   /account-rename <name> <new>  rename an account
   ! cca switch <name>         the same switch, if a client's policy hides those
-                              (run by Claude: --yes skips the question across companies,
-                              --then "<message>" is what the moved session starts with)
+                              (Claude runs `cca switch <name> --yes` to switch on its own:
+                              nothing asks anyone, and what would is refused before the
+                              session closes; --then "<message>" is the moved session's
+                              first message, instead of "carry on where you left off")
 
 Accounts
   cca add <name> --email E    add an account: sign in once, then a 1-year token

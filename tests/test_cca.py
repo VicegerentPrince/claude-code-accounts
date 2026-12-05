@@ -1246,6 +1246,24 @@ class TrustTests(unittest.TestCase):
                                          "/x": {"hasTrustDialogAccepted": False}})
         self.assertEqual(g["userID"], "b")
 
+    def test_trust_above_a_git_repository_doesnt_count_inside_it(self):
+        # Claude Code (2.1.337) looks from the folder up to the top of its repository, no further
+        yes = {"hasTrustDialogAccepted": True}
+        repo, inner = self.tmp / "repo", self.tmp / "repo" / "src"
+        inner.mkdir(parents=True)
+        (repo / ".git").write_text("gitdir: elsewhere\n")  # a worktree's .git is a file
+        self.assertEqual(self.m.git_root(str(inner)), str(repo))
+        self.assertIsNone(self.m.git_root(str(self.tmp)))
+        above = self.acct("above", {str(self.tmp): yes})
+        self.assertFalse(self.m.folder_trusted(above, [str(inner)]))  # Claude would ask there
+        self.assertTrue(self.m.folder_trusted(above, [str(self.tmp / "loose")]))
+        # so the account it moves to gets the repository's own trust, though it trusts a folder above
+        frm = self.acct("frm", {str(repo): yes})
+        self.m.carry_trust(frm, above, [str(inner)])
+        self.assertIs(json.loads(above.global_json.read_text())["projects"][str(repo)]["hasTrustDialogAccepted"],
+                      True)
+        self.assertTrue(self.m.folder_trusted(above, [str(inner)]))
+
     def test_left_alone(self):
         yes = {"hasTrustDialogAccepted": True}
         cases = (
@@ -1280,12 +1298,34 @@ class CarryOnTests(unittest.TestCase):
         self.sb.add("globex", "dev@globex.test")
         self.work = self.sb.root / "work"
         self.work.mkdir()
+        self.trust("acme", self.work)  # Claude runs in a folder its account trusts
         self.assertEqual(self.sb.run("setup-shell").returncode, 0)
         self.snippet = self.sb.cca_home / "shell" / "cca.zsh"
         self.once = self.sb.root / "ran-once"
 
     def tearDown(self):
         self.sb.cleanup()
+
+    def trust(self, name, folder):
+        p = self.sb.acct(name) / "claude" / ".claude.json"
+        g = json.loads(p.read_text())
+        g.setdefault("projects", {})[str(folder)] = {"hasTrustDialogAccepted": True}
+        p.write_text(json.dumps(g))
+
+    @staticmethod
+    def moved(frm="acme", to="globex"):
+        """The first message of a session a conversation carried on to."""
+        return load_module().CARRY_PROMPT.format(frm=frm, to=to)
+
+    def came_back(self, *says):
+        """The conversation went back to acme with a message saying why."""
+        (a, a_args, sid), (b, b_args, b_sid) = self.sessions()
+        self.assertEqual((a, a_args, b, b_args[:2], b_sid), ("acme", [], "acme", ["--resume", sid], sid))
+        self.assertEqual(len(b_args), 3, b_args)
+        self.assertIn("The account switch didn't happen (", b_args[2])
+        self.assertIn("This conversation is still on 'acme'. Choose another account or carry on here.", b_args[2])
+        for s in says:
+            self.assertIn(s, b_args[2])
 
     def zsh(self, body, steps=None, **env):
         """Run `body` in zsh with cca's shell setup, like a terminal. With
@@ -1309,8 +1349,10 @@ class CarryOnTests(unittest.TestCase):
         code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes")
         (a, a_args, sid), (b, b_args, b_sid) = self.sessions()
         self.assertEqual((a, a_args), ("acme", []))
-        m = load_module()
-        self.assertEqual((b, b_args, b_sid), ("globex", ["--resume", sid, m.CARRY_PROMPT], sid))
+        # Claude Code sends the last argument as the first prompt, so Claude carries on by itself
+        self.assertEqual((b, b_args, b_sid), ("globex", ["--resume", sid, self.moved()], sid))
+        self.assertEqual(self.moved(), "This conversation just moved from Claude account 'acme' to 'globex'. "
+                                       "Carry on where you left off.")
         self.assertIn("carries on as 'globex'", self.ran())
         self.assertIn("Carrying the conversation on to 'globex'", out)
         self.assertIn("carried on from 'acme'", out)  # the banner says why
@@ -1323,20 +1365,23 @@ class CarryOnTests(unittest.TestCase):
     def test_the_folder_stays_trusted_on_the_account_it_moves_to(self):
         def trusted(name):
             g = json.loads((self.sb.acct(name) / "claude" / ".claude.json").read_text())
-            return (g.get("projects", {}).get(top) or {}).get("hasTrustDialogAccepted")
-        top = str(self.sb.root)  # a folder above the one Claude runs in
-        p = self.sb.acct("acme") / "claude" / ".claude.json"
-        g = json.loads(p.read_text())
-        g.setdefault("projects", {})[top] = {"hasTrustDialogAccepted": True}
-        p.write_text(json.dumps(g))
+            return (g.get("projects", {}).get(str(self.work)) or {}).get("hasTrustDialogAccepted")
         busy = subprocess.Popen([str(self.sb.bin / "claude")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 env=self.sb.env(CLAUDE_CONFIG_DIR=str(self.sb.acct("globex") / "claude"),
                                                 FAKE_SESSION_SLEEP="30", FAKE_LOG=str(self.sb.root / "busy.log")))
         try:
             time.sleep(0.5)
-            code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes")
+            # Claude switching on its own: Claude would stop at globex's trust question with nobody
+            # there, and globex's running session keeps cca from writing its file, so nothing closes
+            code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes", FAKE_AFTER_RUN="0")
+            self.assertIn("Not switching, so this session stays open: 'globex' hasn't trusted", self.ran())
+            self.assertIn("and one is", self.ran())  # says why cca can't copy it
+            self.assertEqual([x[0] for x in self.sessions()], ["acme"])
+            # /account-switch, typed by someone who can answer: it goes, and says what to answer
+            self.once.unlink()
+            code, out = self.zsh("claude @acme", FAKE_RUN="cca slash account-switch globex")
             self.assertIsNone(trusted("globex"))  # one of globex's sessions is running: its file is left alone
-            sid = self.sessions()[0][2]
+            sid = self.sessions()[1][2]
             self.assertIn("hasn't trusted this folder yet, so Claude asks first", out)  # so it says what to do
             self.assertIn(f"claude @acme --resume {sid}", out)
         finally:
@@ -1346,28 +1391,34 @@ class CarryOnTests(unittest.TestCase):
         code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes")
         self.assertIs(trusted("globex"), True)
         self.assertNotIn("Claude asks first", out)
-        self.assertEqual([x[0] for x in self.sessions()], ["acme", "globex", "acme", "globex"])
+        self.assertEqual([x[0] for x in self.sessions()], ["acme", "acme", "globex", "acme", "globex"])
 
     def test_slash_command_through_the_snippet_inside_the_session(self):
         # the Bash tool loads your shell functions; inside a session they must
-        # leave the session's own variables alone
+        # leave the session's own variables alone. /account-switch carries on by itself too.
         cmd = f"zsh -f -c 'source {self.snippet}; cca slash account-switch globex'"
         code, out = self.zsh("claude", FAKE_RUN=cmd)
         self.assertEqual([x[:2] for x in self.sessions()],
-                         [("default", []), ("globex", ["--resume", self.sessions()[0][2]])])
+                         [("default", []), ("globex", ["--resume", self.sessions()[0][2], self.moved("default")])])
 
     def test_picker_in_the_terminal_when_no_account_is_named(self):
         code, out = self.zsh("claude @acme", steps=[("back to 'acme'", "\x1b[B"), ("back to 'acme'", "\r")],
-                             FAKE_RUN="cca switch --yes")
+                             FAKE_RUN="cca slash account-switch")
         names = [x[:2] for x in self.sessions()]
-        self.assertEqual(names[1], ("globex", ["--resume", self.sessions()[0][2], load_module().CARRY_PROMPT]), out)
+        self.assertEqual(names[1], ("globex", ["--resume", self.sessions()[0][2], self.moved()]), out)
         self.assertIn("Carry the conversation on to which account?", out)
 
     def test_picker_quit_goes_back_to_the_same_conversation(self):
-        code, out = self.zsh("claude @acme", steps=[("back to 'acme'", "q")], FAKE_RUN="cca switch --yes")
+        code, out = self.zsh("claude @acme", steps=[("back to 'acme'", "q")], FAKE_RUN="cca slash account-switch")
         sid = self.sessions()[0][2]
         self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("acme", ["--resume", sid])], out)
         self.assertIn("Back to the conversation on 'acme'", out)
+
+    def test_nobody_at_the_picker_goes_back_and_says_why(self):
+        # `cca switch` with no account, run by Claude: the list gives up after CARRY_WAIT
+        code, out = self.zsh("claude @acme", steps=[], FAKE_RUN="cca switch", CCA_CARRY_WAIT="1")
+        self.assertIn("back there after 1 s without a key", out)
+        self.came_back("nobody chose an account in the terminal within 1 s")
 
     def test_an_account_that_cant_start_sends_it_back(self):
         p = self.sb.acct("globex") / "claude" / ".credentials.json"
@@ -1408,10 +1459,25 @@ class CarryOnTests(unittest.TestCase):
         code, out = self.zsh("claude @acme", FAKE_RUN=add + "cca switch globex --yes --then 'Go on.'")
         self.assertEqual(self.sessions()[3][:2], ("globex", ["--resume", self.sessions()[2][2], "Go on."]), out)
 
+    def test_a_sign_in_nobody_answers_goes_back_and_says_why(self):
+        # `cca switch` with no account: the one picked in the terminal needs a sign-in, and nobody
+        # answers the question, so after CARRY_WAIT the conversation goes back saying why
+        (self.sb.acct("globex") / "claude" / ".credentials.json").unlink()
+        code, out = self.zsh("claude @acme", steps=[("back to 'acme'", "\x1b[B"), ("back to 'acme'", "\r")],
+                             FAKE_RUN="cca switch", CCA_CARRY_WAIT="2")
+        self.assertIn("Sign in to 'globex' now? [Y/n] (no answer in 2 s: no)", out)
+        self.came_back("'globex' couldn't start: 'globex' isn't signed in")
+
+    def test_yes_needs_the_account(self):
+        # --yes means nobody may be at the terminal, so there's nobody to pick one
+        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch --yes", FAKE_AFTER_RUN="0")
+        self.assertIn("--yes needs the account", self.ran())
+        self.assertEqual([x[0] for x in self.sessions()], ["acme"], out)
+
     def test_no_messages_yet_starts_fresh_there(self):
+        # nothing to carry on, so no "carry on" either
         code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes", FAKE_TRANSCRIPT=None)
-        self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("globex", [load_module().CARRY_PROMPT])],
-                         out)
+        self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("globex", [])], out)
         self.assertIn("had no messages yet", out)
 
     def test_the_moved_session_starts_with_the_message_claude_left(self):
@@ -1441,6 +1507,21 @@ class CarryOnTests(unittest.TestCase):
         self.assertEqual(len(b_args), 3, out)
         self.assertIn("The account switch didn't happen", b_args[2])
         self.assertIn("answered no to moving it to 'globex'", b_args[2])
+
+    def test_nobody_answering_the_organisation_question_keeps_it_there(self):
+        # Claude ran `cca switch` without --yes and nobody is at the terminal: after CARRY_WAIT
+        # the conversation stays in its organisation, and Claude is told why
+        self.sb.run("login", "globex", FAKE_LOGIN_ORG="Globex Inc")
+        code, out = self.zsh("claude @acme", steps=[], FAKE_RUN="cca switch globex", CCA_CARRY_WAIT="1")
+        self.assertIn("(no answer in 1 s: no)", out)
+        self.came_back("moving it to 'globex', in another organisation, needs a yes in the terminal, "
+                       "and nobody answered within 1 s")
+
+    def test_switching_on_its_own_asks_nothing_across_organisations(self):
+        self.sb.run("login", "globex", FAKE_LOGIN_ORG="Globex Inc")
+        code, out = self.zsh("claude @acme", steps=[], FAKE_RUN="cca switch globex --yes --then 'Next: step 4.'")
+        self.assertNotIn("Everything in it goes", out)
+        self.assertEqual(self.sessions()[1][:2], ("globex", ["--resume", self.sessions()[0][2], "Next: step 4."]))
 
     def test_the_same_organisation_doesnt_ask(self):
         code, out = self.zsh("claude @acme", steps=[], FAKE_RUN="cca switch globex")  # a terminal, to ask in

@@ -7,7 +7,7 @@ from one account to another without logging out.**
 ![Python 3.9+, standard library only](https://img.shields.io/badge/python-3.9%2B%20stdlib-informational)
 ![Linux · macOS · Windows](https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey)
 [![tests](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml/badge.svg)](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml)
-![Tests: 103](https://img.shields.io/badge/tests-103%20passing-brightgreen)
+![Tests: 126](https://img.shields.io/badge/tests-126%20passing-brightgreen)
 
 ![/account-switch moves a running conversation from acme to globex: same history, other account](docs/img/switch.webp)
 
@@ -243,21 +243,29 @@ Good to know:
   `/login`: its next reply sends everything in the conversation to that
   account. When Claude itself runs the switch (`cca switch`), cca asks you
   first if the companies differ, unless you have told Claude it may switch
-  on its own (`cca switch <name> --yes`).
-- **Claude carries on by itself after `cca switch`.** The session it moves to
-  starts with a message ("Carry on where you left off"), so the work goes on
-  without anyone typing. `--then "<message>"` says something more specific,
-  and `--then ""` sends nothing. `/account-switch`, which you type, sends
-  nothing: the conversation waits for you as before.
+  on its own (`cca switch <name> --yes`). Enter is yes; with no answer in a
+  minute, it's no, and the conversation stays where it was.
+- **Claude carries on by itself after a switch.** The session it moves to
+  starts with a message ("This conversation just moved from Claude account
+  'acme' to 'globex'. Carry on where you left off."), after `/account-switch`
+  and `cca switch` alike, so the work goes on without anyone typing.
+  `cca switch --then "<message>"` says something more specific, and
+  `--then ""` sends nothing.
 - **The conversation keeps its permission mode** (auto mode, say), read from
   its history: `--resume` alone would start in the default mode, which asks
   before every command. Bypass mode isn't carried, since it asks first.
 - **And its effort level** (`/effort max` lasts one session; the moved one
   starts at the same level, passed as `--effort`).
-- **Nothing waits on a question when Claude switches.** `cca switch` refuses an
-  account that would ask for a sign-in before it closes anything, so the
-  session stays open to pick another. If the move fails anyway, the
-  conversation reopens where it was with a message saying why.
+- **Nothing waits on a question when Claude switches.** Before it closes
+  anything, `cca switch <name>` refuses an account that would ask for a
+  sign-in, or that would ask whether you trust the folder (see "Trust comes
+  along"), so the session stays open to pick another. `--yes` needs the
+  account's name, since nobody may be there to pick one. A question that can
+  still come up (another company without `--yes`, or the list after
+  `cca switch` with no name) gives up after a minute (`CCA_CARRY_WAIT`, in
+  seconds) and keeps the conversation where it was. If the move doesn't
+  happen, the conversation reopens where it was with a message saying why, so
+  Claude can choose again.
 - **Don't switch with `/login` any more.** It overwrites the saved sign-in of
   whichever account the session is on, which brings the codes back. Use
   `/account-switch`, and `/account-login` to renew.
@@ -270,12 +278,16 @@ Good to know:
   account's own settings instead.
 - **Trust comes along.** If the new account hasn't opened this folder before,
   cca copies the trust you gave it on the old account, so Claude doesn't stop
-  to ask. (It skips this while one of that account's sessions is running,
-  because they rewrite the same file, and tells you to answer yes.)
+  to ask. It skips this while one of that account's sessions is running,
+  because they rewrite the same file: then `/account-switch` tells you to
+  answer yes, and `cca switch` refuses before it closes anything. Inside a git
+  repository, Claude Code counts only trust given to the repository or a
+  folder in it, not to a folder above it, and so does cca.
 - If the new account's sign-in has ended and it has no token, cca offers to
   sign in. Say no, or if it can't start at all, and the conversation goes
   back to the old account.
-- A conversation with no messages yet starts fresh on the new account.
+- A conversation with no messages yet starts fresh on the new account, with
+  no first message.
 
 How it works: the session closes, and the `claude` shell function that
 started it reopens it with `claude @globex --resume <id>`. History is shared,
@@ -445,9 +457,12 @@ are what cca relies on:
   - A session that gets SIGTERM saves the conversation, puts the terminal back
     as it was, and exits.
   - `claude --resume <id>` finds a conversation another account's session
-    saved, since `projects/` is shared.
+    saved, since `projects/` is shared. `claude --resume <id> "<message>"`
+    sends the message as the first prompt, so Claude answers without anyone
+    typing, and `--permission-mode <mode>` beside it sets the mode.
   - A folder trusted on a parent folder (`projects[<parent>].hasTrustDialogAccepted`
-    in `.claude.json`) counts as trusted.
+    in `.claude.json`) counts as trusted, but inside a git repository only up
+    to the repository's top folder (the nearest one with a `.git`).
 
 ## Tests
 
@@ -455,7 +470,7 @@ are what cca relies on:
 python3 -m unittest discover -s tests -v
 ```
 
-103 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
+126 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
 browsers, in a throwaway home folder. They don't use the network or touch your
 real setup.
 
