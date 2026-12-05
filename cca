@@ -120,9 +120,9 @@ CARRY_PROMPT_MAX = 4000       # the first message a carried-on session gets (`cc
 CARRY_PROMPT = ("This conversation just moved from Claude account '{frm}' to '{to}'. "
                 "Carry on where you left off.")
 # A question on the way (another organisation, which account, sign in now?)
-# waits this long after `cca switch`, which Claude runs, maybe with nobody at
-# the terminal; then it takes the answer that keeps the conversation where it
-# was. /account-switch, which a person types, waits for them.
+# waits this long, since nobody may be at the terminal (Claude runs `cca
+# switch`, and you may walk away after /account-switch); then it takes the
+# answer that keeps the conversation where it was.
 try:
     CARRY_WAIT = max(1, min(600, int(os.environ.get("CCA_CARRY_WAIT") or 60)))
 except ValueError:
@@ -3146,15 +3146,15 @@ def run_dir():
     return d
 
 
-def handoff(action, name=None, confirmed=False, email=None, prompt=None, wait=0):
+def handoff(action, name=None, confirmed=False, email=None, prompt=None, wait=0, auto=False):
     """Close this session and carry its conversation on in the terminal that
     started it: on another account ("switch"; no name = choose there), or back
     on this one after a sign-in ("login") or a new account ("add").
 
     `prompt` is the first message the carried-on session gets: None for the
-    usual one (CARRY_PROMPT), "" for none. `wait` (set by `cca switch`, which
-    Claude runs, maybe with nobody at the terminal) limits each question on the
-    way; 0 waits as long as it takes."""
+    usual one (CARRY_PROMPT), "" for none. `wait` limits each question on the
+    way (0 waits as long as it takes). `auto`: `cca switch`, which Claude runs,
+    maybe with nobody at the terminal."""
     sess = Session()
     if not sess.inside:
         die("That's for inside a Claude session (/account-switch there). In a terminal: claude @<name> -c")
@@ -3186,7 +3186,8 @@ def handoff(action, name=None, confirmed=False, email=None, prompt=None, wait=0)
         return 1
     write_json(run_dir() / f"{shell}.json", {
         "v": 1, "action": action, "account": name, "email": email, "confirmed": bool(confirmed),
-        "prompt": prompt, "wait": int(wait), "effort": session_effort(), "session": sess.id, "from": sess.account,
+        "prompt": prompt, "wait": int(wait), "auto": bool(auto), "effort": session_effort(), "session": sess.id,
+        "from": sess.account,
         "claude_pid": sess.pid,
         "created": time.time()})
     if action == "switch":
@@ -3233,19 +3234,30 @@ def cmd_switch(args):
             except NeedsSignIn as e:
                 die(f"Not switching, so this session stays open: {e.why}. Renew it with: cca login {acct.name}")
         refuse_untrusted(acct)
-    return handoff("switch", pos[0] if pos else None, confirmed=yes, prompt=then, wait=CARRY_WAIT)
+    return handoff("switch", pos[0] if pos else None, confirmed=yes, prompt=then, wait=CARRY_WAIT, auto=True)
+
+
+def process_cwd(pid):
+    """Another process's working folder (/proc on Linux, lsof on macOS), or None."""
+    try:
+        if HAS_PROC:
+            return os.readlink(f"/proc/{int(pid)}/cwd")
+        if IS_MAC:
+            r = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-a", "-p", str(int(pid)), "-d", "cwd",
+                                "-Fn"], capture_output=True, text=True, timeout=10)
+            return next((ln[1:] for ln in r.stdout.splitlines() if ln.startswith("n/")), None)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def shell_folders(shell):
-    """The folder the conversation carries on in: the terminal shell's (read
-    on Linux; elsewhere this session's own), with this session's own path to
-    it if that goes through a link."""
-    if not HAS_PROC:
-        return here_paths()
-    try:
-        real = os.readlink(f"/proc/{int(shell)}/cwd")
-    except (OSError, ValueError):
-        return here_paths()
+    """The folder the conversation carries on in (the terminal shell's), with
+    this session's own path to it if that goes through a link; None if it
+    can't be read here."""
+    real = process_cwd(shell)
+    if not real:
+        return None
     out = [real]
     for p in here_paths():
         try:
@@ -3262,13 +3274,15 @@ def refuse_untrusted(acct):
     terminal) that would stop at the question is refused while this session is
     still open. Fine when the account trusts the folder already, or when
     carry_trust will copy your trust over from this account."""
+    if IS_WIN:
+        return  # cca doesn't read Windows' trust entries (C:/...), so it can't tell
     sess = Session()
     shell = sess.waiting_shell() if sess.inside else None
     if not shell or acct.name == sess.account:
         return  # handoff says what's wrong, or that there's nothing to do
     folders = shell_folders(shell)
-    if folder_trusted(acct, folders):
-        return
+    if not folders or folder_trusted(acct, folders):
+        return  # (not knowing the folder here, cca carry-on checks it there, and comes back if need be)
     src = folder_trusted(Account(sess.account), folders)
     if src and not acct.is_default and not count_sessions().get(str(acct.claude)):
         return  # carry_trust copies it over
@@ -3461,12 +3475,13 @@ def cmd_carry_on(args):
     raw = req.get("prompt")   # None: the usual first message; "": none (older notes: "" too)
     prompt = None if raw is None else (raw if carry_prompt_ok(raw) else "")
     effort = req.get("effort") if req.get("effort") in EFFORTS else ""
-    w = req.get("wait")       # set by `cca switch`, which Claude runs
+    w = req.get("wait")       # how long each question waits (older notes: as long as it takes)
     wait = w if isinstance(w, int) and not isinstance(w, bool) and 0 < w <= 600 else 0
+    auto = req.get("auto") is True   # `cca switch`, which Claude runs
     # `cca switch <account>` checked the sign-in and the folder before it closed the session, and
     # maybe nobody is at the terminal: nothing on the way stops to ask (the organisation question,
     # asked only without --yes, gives up after `wait`)
-    alone = bool(wait and name)
+    alone = auto and bool(name)
     failed = None
     try:
         if action == "switch":
@@ -3492,7 +3507,7 @@ def cmd_carry_on(args):
                     asks = not folder_trusted(acct, folders)
                 except (OSError, CcaError, ValueError):
                     asks = False  # it only saves a question
-                if asks and alone:
+                if asks and alone and not IS_WIN:
                     die("it hasn't trusted this folder, and Claude would stop to ask about it in the terminal")
                 say(dim("▸ ") + f"Carrying the conversation on to '{name}'.")
                 if asks:
@@ -3521,7 +3536,7 @@ def cmd_carry_on(args):
     # that says so, so Claude chooses again instead of waiting for someone to type. (/account-switch,
     # which you type, goes back quietly: you're there.)
     note = (f"The account switch didn't happen ({failed}). This conversation is still on '{shown(frm)}'. "
-            "Choose another account or carry on here.") if wait and prompt != "" and failed and action == "switch" \
+            "Choose another account or carry on here.") if auto and prompt != "" and failed and action == "switch" \
         else ""
     return reopen(frm, sid, note[:CARRY_PROMPT_MAX], effort, ask=not alone, wait=wait)
 
@@ -3787,7 +3802,7 @@ def cmd_slash(args):
         if len(rest) > 1:
             die("Usage: /account-switch [account]")
         target = rest[0] if rest and rest[0] != PICK_ALL else None
-        return handoff("switch", target, confirmed=True)
+        return handoff("switch", target, confirmed=True, wait=CARRY_WAIT)
     if name == "account-map":
         if rest in (["--off"], ["off"]):
             return cmd_unmap([])

@@ -1246,6 +1246,7 @@ class TrustTests(unittest.TestCase):
                                          "/x": {"hasTrustDialogAccepted": False}})
         self.assertEqual(g["userID"], "b")
 
+    @unittest.skipIf(os.name == "nt", "cca reads trust entries as POSIX paths")
     def test_trust_above_a_git_repository_doesnt_count_inside_it(self):
         # Claude Code (2.1.337) looks from the folder up to the top of its repository, no further
         yes = {"hasTrustDialogAccepted": True}
@@ -1467,6 +1468,15 @@ class CarryOnTests(unittest.TestCase):
                              FAKE_RUN="cca switch", CCA_CARRY_WAIT="2")
         self.assertIn("Sign in to 'globex' now? [Y/n] (no answer in 2 s: no)", out)
         self.came_back("'globex' couldn't start: 'globex' isn't signed in")
+
+    def test_after_account_switch_a_sign_in_nobody_answers_goes_back_quietly(self):
+        # /account-switch, typed by someone who may have walked away: the sign-in offer gives up
+        # after CARRY_WAIT too, and the conversation goes back as it was (no message: they typed it)
+        (self.sb.acct("globex") / "claude" / ".credentials.json").unlink()
+        code, out = self.zsh("claude @acme", steps=[], FAKE_RUN="cca slash account-switch globex", CCA_CARRY_WAIT="1")
+        self.assertIn("Sign in to 'globex' now? [Y/n] (no answer in 1 s: no)", out)
+        sid = self.sessions()[0][2]
+        self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("acme", ["--resume", sid])], out)
 
     def test_yes_needs_the_account(self):
         # --yes means nobody may be at the terminal, so there's nobody to pick one

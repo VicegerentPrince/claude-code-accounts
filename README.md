@@ -7,7 +7,7 @@ from one account to another without logging out.**
 ![Python 3.9+, standard library only](https://img.shields.io/badge/python-3.9%2B%20stdlib-informational)
 ![Linux · macOS · Windows](https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey)
 [![tests](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml/badge.svg)](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml)
-![Tests: 126](https://img.shields.io/badge/tests-126%20passing-brightgreen)
+![Tests: 127](https://img.shields.io/badge/tests-127%20passing-brightgreen)
 
 ![/account-switch moves a running conversation from acme to globex: same history, other account](docs/img/switch.webp)
 
@@ -261,11 +261,11 @@ Good to know:
   sign-in, or that would ask whether you trust the folder (see "Trust comes
   along"), so the session stays open to pick another. `--yes` needs the
   account's name, since nobody may be there to pick one. A question that can
-  still come up (another company without `--yes`, or the list after
-  `cca switch` with no name) gives up after a minute (`CCA_CARRY_WAIT`, in
-  seconds) and keeps the conversation where it was. If the move doesn't
-  happen, the conversation reopens where it was with a message saying why, so
-  Claude can choose again.
+  still come up (another company without `--yes`, the list with no name, or
+  signing in again) gives up after a minute (`CCA_CARRY_WAIT`, in seconds),
+  after `/account-switch` too, and keeps the conversation where it was. If a
+  move Claude ran doesn't happen, the conversation reopens where it was with
+  a message saying why, so Claude can choose again.
 - **Don't switch with `/login` any more.** It overwrites the saved sign-in of
   whichever account the session is on, which brings the codes back. Use
   `/account-switch`, and `/account-login` to renew.
@@ -284,8 +284,8 @@ Good to know:
   repository, Claude Code counts only trust given to the repository or a
   folder in it, not to a folder above it, and so does cca.
 - If the new account's sign-in has ended and it has no token, cca offers to
-  sign in. Say no, or if it can't start at all, and the conversation goes
-  back to the old account.
+  sign in. Say no (or nothing, for a minute), or if it can't start at all,
+  and the conversation goes back to the old account.
 - A conversation with no messages yet starts fresh on the new account, with
   no first message.
 
@@ -470,7 +470,7 @@ are what cca relies on:
 python3 -m unittest discover -s tests -v
 ```
 
-126 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
+127 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
 browsers, in a throwaway home folder. They don't use the network or touch your
 real setup.
 
