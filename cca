@@ -111,6 +111,12 @@ ACCOUNT_REF_RE = re.compile(r"^@([a-z0-9][a-z0-9._-]{0,31})?$")   # `claude @acm
 TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{40,1024}")
 SESSION_ID_RE = re.compile(r"^[0-9a-fA-F][0-9a-fA-F-]{7,63}$")
 CARRY_MAX_AGE = 120           # a note to carry a conversation on is acted on only this fresh
+CARRY_PROMPT_MAX = 4000       # the first message a carried-on session gets (`cca switch --then`)
+# `cca switch` is what Claude itself runs: the session it carries on to starts
+# with this message, so the work goes on without anyone typing (Muneeb, 6 Dec
+# 2026: "when I do write Y and then hit enter, you still do not continue").
+CARRY_PROMPT = ("This conversation just moved to another Claude account (cca switch). "
+                "Carry on where you left off.")
 DAY = 86400
 LOGIN_MARGIN = 10 * 60        # treat a sign-in this close to its end as ended
 WARN_LOGIN = 7 * DAY          # warn this long before a sign-in ends
@@ -3092,10 +3098,11 @@ def run_dir():
     return d
 
 
-def handoff(action, name=None, confirmed=False, email=None):
+def handoff(action, name=None, confirmed=False, email=None, prompt=None):
     """Close this session and carry its conversation on in the terminal that
     started it: on another account ("switch"; no name = choose there), or back
-    on this one after a sign-in ("login") or a new account ("add")."""
+    on this one after a sign-in ("login") or a new account ("add"). `prompt`, if
+    given, is the first message the carried-on session gets."""
     sess = Session()
     if not sess.inside:
         die("That's for inside a Claude session (/account-switch there). In a terminal: claude @<name> -c")
@@ -3127,7 +3134,8 @@ def handoff(action, name=None, confirmed=False, email=None):
         return 1
     write_json(run_dir() / f"{shell}.json", {
         "v": 1, "action": action, "account": name, "email": email, "confirmed": bool(confirmed),
-        "session": sess.id, "from": sess.account, "claude_pid": sess.pid, "created": time.time()})
+        "prompt": prompt or "", "session": sess.id, "from": sess.account, "claude_pid": sess.pid,
+        "created": time.time()})
     if action == "switch":
         say(f"Closing this session: the conversation carries on as '{name}' in a moment." if name else
             "Closing this session to show your accounts: the conversation carries on on the one you pick.")
@@ -3138,11 +3146,21 @@ def handoff(action, name=None, confirmed=False, email=None):
     return 0
 
 
+def carry_prompt_ok(text):
+    """A first message Claude takes as its prompt, not as an option."""
+    return isinstance(text, str) and len(text) <= CARRY_PROMPT_MAX and not text.startswith("-") \
+        and "\x00" not in text
+
+
 def cmd_switch(args):
-    pos, opt = take_flags(args, {"--yes": False})
+    pos, opt = take_flags(args, {"--yes": False, "--then": True})
     if len(pos) > 1:
-        die("Usage: cca switch [account]   (inside a Claude session; /account-switch does the same)")
-    return handoff("switch", pos[0] if pos else None, confirmed=bool(opt.get("--yes")))
+        die("Usage: cca switch [account] [--yes] [--then <message>]   "
+            "(inside a Claude session; /account-switch does the same)")
+    then = opt.get("--then", CARRY_PROMPT)
+    if not carry_prompt_ok(then):
+        die(f"--then takes a plain message: not starting with '-', at most {CARRY_PROMPT_MAX} characters.")
+    return handoff("switch", pos[0] if pos else None, confirmed=bool(opt.get("--yes")), prompt=then)
 
 
 def resume_args(acct, sid):
@@ -3257,6 +3275,7 @@ def cmd_carry_on(args):
             and req.get("action") in ("switch", "login", "add") and isinstance(req.get("from"), str)):
         return 0  # stale or not for this terminal
     sid, frm, action, name = req["session"], req["from"], req["action"], req.get("account")
+    prompt = req.get("prompt") if carry_prompt_ok(req.get("prompt")) else ""
     try:
         if action == "switch":
             if not name:
@@ -3275,7 +3294,7 @@ def cmd_carry_on(args):
                 if asks:
                     say(dim(f"  '{name}' hasn't trusted this folder yet, so Claude asks first. Answer yes."))
                     say(dim(f"  If it exits instead, this brings the conversation back: claude @{frm} --resume {sid}"))
-                launch(acct, resume_args(acct, sid), why=f"carried on from '{frm}'")
+                launch(acct, resume_args(acct, sid) + ([prompt] if prompt else []), why=f"carried on from '{frm}'")
         elif action == "login":
             acct = get_account(name)
             prepare(acct)
@@ -4388,6 +4407,8 @@ Inside Claude (they run on this computer, so they work at a limit too)
   /account-add <name> [email] add an account, then carry on
   /account-rename <name> <new>  rename an account
   ! cca switch <name>         the same switch, if a client's policy hides those
+                              (run by Claude: --yes skips the question across companies,
+                              --then "<message>" is what the moved session starts with)
 
 Accounts
   cca add <name> --email E    add an account: sign in once, then a 1-year token

@@ -1309,7 +1309,8 @@ class CarryOnTests(unittest.TestCase):
         code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes")
         (a, a_args, sid), (b, b_args, b_sid) = self.sessions()
         self.assertEqual((a, a_args), ("acme", []))
-        self.assertEqual((b, b_args, b_sid), ("globex", ["--resume", sid], sid))
+        m = load_module()
+        self.assertEqual((b, b_args, b_sid), ("globex", ["--resume", sid, m.CARRY_PROMPT], sid))
         self.assertIn("carries on as 'globex'", self.ran())
         self.assertIn("Carrying the conversation on to 'globex'", out)
         self.assertIn("carried on from 'acme'", out)  # the banner says why
@@ -1359,7 +1360,7 @@ class CarryOnTests(unittest.TestCase):
         code, out = self.zsh("claude @acme", steps=[("back to 'acme'", "\x1b[B"), ("back to 'acme'", "\r")],
                              FAKE_RUN="cca switch --yes")
         names = [x[:2] for x in self.sessions()]
-        self.assertEqual(names[1], ("globex", ["--resume", self.sessions()[0][2]]), out)
+        self.assertEqual(names[1], ("globex", ["--resume", self.sessions()[0][2], load_module().CARRY_PROMPT]), out)
         self.assertIn("Carry the conversation on to which account?", out)
 
     def test_picker_quit_goes_back_to_the_same_conversation(self):
@@ -1378,8 +1379,23 @@ class CarryOnTests(unittest.TestCase):
 
     def test_no_messages_yet_starts_fresh_there(self):
         code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes", FAKE_TRANSCRIPT=None)
-        self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("globex", [])], out)
+        self.assertEqual([x[:2] for x in self.sessions()], [("acme", []), ("globex", [load_module().CARRY_PROMPT])],
+                         out)
         self.assertIn("had no messages yet", out)
+
+    def test_the_moved_session_starts_with_the_message_claude_left(self):
+        # so the work goes on after a switch without anyone typing
+        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes --then 'Resume from the log.'")
+        sid = self.sessions()[0][2]
+        self.assertEqual(self.sessions()[1][:2], ("globex", ["--resume", sid, "Resume from the log."]), out)
+        self.once.unlink()
+        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes --then ''")
+        self.assertEqual(self.sessions()[3][:2], ("globex", ["--resume", self.sessions()[2][2]]), out)
+
+    def test_a_message_that_looks_like_an_option_is_refused(self):
+        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes --then '--model x'", FAKE_AFTER_RUN="0")
+        self.assertIn("--then takes a plain message", self.ran())
+        self.assertEqual([x[0] for x in self.sessions()], ["acme"], out)  # nothing closed
 
     def test_another_organisation_asks_when_claude_did_it(self):
         # `cca switch` without --yes is what Claude itself would run

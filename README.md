@@ -242,7 +242,13 @@ Good to know:
 - **The whole conversation goes to the new account**, the same as with
   `/login`: its next reply sends everything in the conversation to that
   account. When Claude itself runs the switch (`cca switch`), cca asks you
-  first if the companies differ.
+  first if the companies differ, unless you have told Claude it may switch
+  on its own (`cca switch <name> --yes`).
+- **Claude carries on by itself after `cca switch`.** The session it moves to
+  starts with a message ("Carry on where you left off"), so the work goes on
+  without anyone typing. `--then "<message>"` says something more specific,
+  and `--then ""` sends nothing. `/account-switch`, which you type, sends
+  nothing: the conversation waits for you as before.
 - **Don't switch with `/login` any more.** It overwrites the saved sign-in of
   whichever account the session is on, which brings the codes back. Use
   `/account-switch`, and `/account-login` to renew.
