@@ -3134,7 +3134,7 @@ def handoff(action, name=None, confirmed=False, email=None, prompt=None):
         return 1
     write_json(run_dir() / f"{shell}.json", {
         "v": 1, "action": action, "account": name, "email": email, "confirmed": bool(confirmed),
-        "prompt": prompt or "", "session": sess.id, "from": sess.account, "claude_pid": sess.pid,
+        "prompt": prompt or "", "effort": session_effort(), "session": sess.id, "from": sess.account, "claude_pid": sess.pid,
         "created": time.time()})
     if action == "switch":
         say(f"Closing this session: the conversation carries on as '{name}' in a moment." if name else
@@ -3181,6 +3181,14 @@ def resume_args(acct, sid):
 
 
 CARRY_MODES = ("acceptEdits", "auto", "plan", "dontAsk")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def session_effort(env=None):
+    """The effort level the session runs at (Claude Code puts it in CLAUDE_EFFORT). `/effort max` lasts
+    one session, so without this a switch drops back to the default."""
+    e = ((os.environ if env is None else env).get("CLAUDE_EFFORT") or "").strip().lower()
+    return e if e in EFFORTS else ""
 
 
 def session_mode(acct, sid):
@@ -3202,11 +3210,13 @@ def session_mode(acct, sid):
     return None
 
 
-def carried_args(acct, sid, prompt=""):
-    """What the conversation is reopened with: --resume, its permission mode, its first message."""
+def carried_args(acct, sid, prompt="", effort=""):
+    """What the conversation is reopened with: --resume, its permission mode, its effort level, its
+    first message."""
     args = resume_args(acct, sid)
     mode = session_mode(acct, sid) if args else None
-    return args + (["--permission-mode", mode] if mode else []) + ([prompt] if prompt else [])
+    return (args + (["--permission-mode", mode] if mode else []) + (["--effort", effort] if effort in EFFORTS else [])
+            + ([prompt] if prompt else []))
 
 
 def trusting_key(projects, folder):
@@ -3314,6 +3324,7 @@ def cmd_carry_on(args):
         return 0  # stale or not for this terminal
     sid, frm, action, name = req["session"], req["from"], req["action"], req.get("account")
     prompt = req.get("prompt") if carry_prompt_ok(req.get("prompt")) else ""
+    effort = req.get("effort") if req.get("effort") in EFFORTS else ""
     failed = None
     try:
         if action == "switch":
@@ -3335,7 +3346,7 @@ def cmd_carry_on(args):
                     say(dim(f"  '{name}' hasn't trusted this folder yet, so Claude asks first. Answer yes."))
                     say(dim(f"  If it exits instead, this brings the conversation back: claude @{frm} --resume {sid}"))
                 failed = f"'{name}' couldn't start"
-                launch(acct, carried_args(acct, sid, prompt), why=f"carried on from '{frm}'")
+                launch(acct, carried_args(acct, sid, prompt, effort), why=f"carried on from '{frm}'")
         elif action == "login":
             acct = get_account(name)
             prepare(acct)
@@ -3356,15 +3367,15 @@ def cmd_carry_on(args):
     # with a message that says so, so Claude chooses again instead of waiting for someone to type.
     note = (f"The account switch didn't happen ({failed}). This conversation is still on '{frm}'. "
             "Choose another account or carry on here.") if prompt and failed and action == "switch" else ""
-    return reopen(frm, sid, note[:CARRY_PROMPT_MAX])
+    return reopen(frm, sid, note[:CARRY_PROMPT_MAX], effort)
 
 
-def reopen(frm, sid, prompt=""):
+def reopen(frm, sid, prompt="", effort=""):
     """Back to the conversation on the account it was on (with a first message, if any)."""
     try:
         acct = get_account(frm)
         say(dim("▸ ") + f"Back to the conversation on '{frm}'.")
-        launch(acct, carried_args(acct, sid, prompt if carry_prompt_ok(prompt) else ""), why="where it was")
+        launch(acct, carried_args(acct, sid, prompt if carry_prompt_ok(prompt) else "", effort), why="where it was")
     except CcaError as e:
         say(red("cca: ") + str(e))
     except KeyboardInterrupt:

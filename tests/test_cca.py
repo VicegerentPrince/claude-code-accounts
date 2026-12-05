@@ -1386,6 +1386,15 @@ class CarryOnTests(unittest.TestCase):
         self.assertIn("Not switching, so this session stays open: 'globex' isn't signed in", self.ran())
         self.assertEqual([x[0] for x in self.sessions()], ["acme"], out)  # nothing closed
 
+    def test_the_conversation_keeps_its_effort_level(self):
+        # `/effort max` lasts one session: the moved one starts at the same level
+        code, out = self.zsh("claude @acme", FAKE_RUN="CLAUDE_EFFORT=max cca switch globex --yes --then 'Go on.'")
+        sid = self.sessions()[0][2]
+        self.assertEqual(self.sessions()[1][:2], ("globex", ["--resume", sid, "--effort", "max", "Go on."]), out)
+        self.once.unlink()
+        code, out = self.zsh("claude @acme", FAKE_RUN="CLAUDE_EFFORT=bogus cca switch globex --yes --then 'Go on.'")
+        self.assertEqual(self.sessions()[3][:2], ("globex", ["--resume", self.sessions()[2][2], "Go on."]), out)
+
     def test_the_conversation_keeps_its_permission_mode(self):
         # --resume alone starts in the default mode, which asks before every command
         add = (r"""printf '{"permissionMode":"auto"}\n' >> """

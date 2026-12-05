@@ -252,6 +252,8 @@ Good to know:
 - **The conversation keeps its permission mode** (auto mode, say), read from
   its history: `--resume` alone would start in the default mode, which asks
   before every command. Bypass mode isn't carried, since it asks first.
+- **And its effort level** (`/effort max` lasts one session; the moved one
+  starts at the same level, passed as `--effort`).
 - **Nothing waits on a question when Claude switches.** `cca switch` refuses an
   account that would ask for a sign-in before it closes anything, so the
   session stays open to pick another. If the move fails anyway, the
