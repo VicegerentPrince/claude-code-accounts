@@ -369,6 +369,12 @@ shows `limits not seen yet`, and so does a plan without these limits.
 | conversations and memory (`projects/`), prompt history, file history, plans, tasks, todos | the organisation's policy files, background agents and jobs, caches |
 | | its browser profile, and its status-line cache (plan usage stays separate) |
 
+**Memory:** a session cca starts reads and writes its memory straight in
+`~/.claude/projects/<project>/memory` (cca sets `CLAUDE_CODE_REMOTE_MEMORY_DIR`
+to `~/.claude`). Reached through the account's `projects` link instead, the
+notes sit outside the memory folder Claude Code allows itself, and every memory
+save would stop to ask for permission.
+
 **Renaming:** `cca rename <old> <new>` moves the account's folder, and its
 sign-in, token, browser profile and mappings come along. Sessions already
 running keep working through a link under the old name, which goes once they

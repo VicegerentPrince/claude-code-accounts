@@ -892,6 +892,23 @@ class SwitchTests(unittest.TestCase):
         self.assertIsNone(s["env"]["CLAUDE_CONFIG_DIR"])
         self.assertEqual(s["args"], [])
 
+    def test_memory_base_is_the_shared_folder(self):
+        # An account's projects folder is a link to ~/.claude/projects, so its
+        # memory resolves outside the memory folder Claude Code allows itself:
+        # cca points the memory base at ~/.claude, with no link on the way.
+        r, s = self.plain("@acme")
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "acme")
+        self.assertEqual(s["env"]["CLAUDE_CODE_REMOTE_MEMORY_DIR"],
+                         str((self.sb.default / "projects").resolve().parent))
+        # never carried into the default account, or kept when the link is gone
+        r, s = self.plain("@default", CLAUDE_CODE_REMOTE_MEMORY_DIR="/x", CCA_ACCOUNT="acme")
+        self.assertIsNone(s["env"]["CLAUDE_CODE_REMOTE_MEMORY_DIR"])
+        link = self.sb.acct("acme") / "claude" / "projects"
+        link.unlink()
+        (link / "own-project").mkdir(parents=True)  # its own projects, so cca leaves it unshared
+        r, s = self.plain("@acme", CLAUDE_CODE_REMOTE_MEMORY_DIR="/x")
+        self.assertIsNone(s["env"]["CLAUDE_CODE_REMOTE_MEMORY_DIR"])
+
     def test_at_default_from_inside_an_account_session(self):
         r, s = self.plain("@default", "--model", "x", cwd=self.mapped,
                           CLAUDE_CONFIG_DIR=str(self.sb.acct("acme") / "claude"), CCA_ACCOUNT="acme",

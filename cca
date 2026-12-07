@@ -102,6 +102,9 @@ SESSION_VARS = (
     "CLAUDE_CODE_SCRATCHPAD_DIR",
 )
 CCA_VARS = ("CCA_ACCOUNT", "CCA_ACCOUNT_DIR", "CCA_USE", "CCA_SHELL")
+# Set by cca so an account session writes its memory without asking (see
+# shared_memory_base); never carried into another account or the default one.
+MEMORY_VARS = ("CLAUDE_CODE_REMOTE_MEMORY_DIR",)
 
 COMMANDS = {"run", "add", "login", "token", "ls", "list", "status", "map", "unmap", "which",
             "use", "pick", "global", "rename", "switch", "usage", "browser", "doctor", "rm", "remove", "reset-settings",
@@ -884,11 +887,33 @@ def with_session_extras(env):
     return env
 
 
+def shared_memory_base(acct):
+    """~/.claude, when the account's projects folder is the shared one.
+
+    Claude Code lets a session write its own memory without asking only when the
+    real path of the note is inside its memory folder as spelled. An account's
+    memory folder is <account>/claude/projects/<project>/memory, and projects is
+    a link to ~/.claude/projects, so every note resolves outside it and each
+    memory save stopped for permission. CLAUDE_CODE_REMOTE_MEMORY_DIR moves the
+    part before /projects to ~/.claude itself: the same notes, with no link on
+    the way. Claude Code names the project folder the same way under it."""
+    try:
+        shared = (DEFAULT_DIR / "projects").resolve(strict=True)
+        if (acct.claude / "projects").resolve(strict=True) != shared:
+            return None
+    except OSError:
+        return None
+    return str(shared.parent)
+
+
 def account_env(acct, mode="login", token=None):
-    env = scrubbed(os.environ, AUTH_VARS + SESSION_VARS + CCA_VARS)
+    env = scrubbed(os.environ, AUTH_VARS + SESSION_VARS + CCA_VARS + MEMORY_VARS)
     env["CLAUDE_CONFIG_DIR"] = str(acct.claude)
     env["CCA_ACCOUNT"] = acct.name
     env["CCA_ACCOUNT_DIR"] = str(acct.dir)
+    memory_base = shared_memory_base(acct)
+    if memory_base:
+        env["CLAUDE_CODE_REMOTE_MEMORY_DIR"] = memory_base
     if not IS_WIN:
         env["BROWSER"] = str(CCA_HOME / "bin" / "browser")
     if mode == "token":
@@ -899,7 +924,7 @@ def account_env(acct, mode="login", token=None):
 def default_env():
     env = dict(os.environ)
     inside_account = bool(env.get("CCA_ACCOUNT"))
-    env = scrubbed(env, ("CLAUDE_CONFIG_DIR",) + CCA_VARS)
+    env = scrubbed(env, ("CLAUDE_CONFIG_DIR",) + CCA_VARS + MEMORY_VARS)
     if inside_account:  # started from an account's session: start clean
         env = scrubbed(env, AUTH_VARS + SESSION_VARS)
     if env.get("BROWSER") == str(CCA_HOME / "bin" / "browser"):

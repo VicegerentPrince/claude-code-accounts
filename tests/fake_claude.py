@@ -34,7 +34,7 @@ global_json = os.path.join(cfg, ".claude.json") if custom else os.path.join(home
 creds_path = os.path.join(cfg, ".credentials.json")
 KEYS = ("CLAUDE_CONFIG_DIR", "BROWSER", "CCA_ACCOUNT", "CCA_ACCOUNT_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_API_KEY", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "KEEP_ME", "CCA_USE", "CCA_SHELL",
-        "CLAUDE_CODE_PLUGIN_DIRS")
+        "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_REMOTE_MEMORY_DIR")
 
 
 def record(kind, **extra):
