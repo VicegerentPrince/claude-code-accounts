@@ -23,6 +23,8 @@ CCA = ROOT / "cca"
 FAKE = ROOT / "tests" / "fake_claude.py"
 PY = sys.executable
 WIN = os.name == "nt"
+for _k in [k for k in os.environ if k.startswith(("CLAUDE", "CCA_", "ANTHROPIC_"))]:
+    del os.environ[_k]   # an outer Claude session's: see test_cca.py
 
 
 def load_module():
@@ -162,6 +164,30 @@ class CliTests(unittest.TestCase):
         self.h.add("acme", "ops@acme.test")
         r = self.h.run("run", "acme", "--", "-p", "hi")   # the fake fails -p without a valid token
         self.assertNotEqual(r.returncode, 0)
+
+    def test_an_ended_sign_in_goes_on_with_the_1_year_token(self):
+        claude = self.h.add("acme", "ops@acme.test")
+        token, creds = "sk-ant-oat01-" + "a" * 95, claude / ".credentials.json"
+        (claude.parent / "token").write_text(token)
+        (claude.parent / "token").chmod(0o600)
+        meta = json.loads((claude.parent / "account.json").read_text())
+        meta["token"] = {"created": time.time(), "expires": time.time() + 300 * 86400, "verified": True}
+        (claude.parent / "account.json").write_text(json.dumps(meta))
+        d = json.loads(creds.read_text())
+        d["claudeAiOauth"]["refreshTokenExpiresAt"] = (time.time() - 3600) * 1000
+        creds.write_text(json.dumps(d))
+        r = self.h.run("run", "acme", "--", "--resume", "x")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        env = [x for x in self.h.records() if x["args"][:1] == ["--resume"]][-1]["env"]
+        saved = json.loads(creds.read_text())["claudeAiOauth"]
+        if load_module().HAS_PROC:             # Linux: in the sign-in's place
+            self.assertEqual((saved["accessToken"], saved["refreshToken"]), (token, None))
+            self.assertIsNone(env["CLAUDE_CODE_OAUTH_TOKEN"])
+        else:                                  # the documented way
+            self.assertEqual(saved["accessToken"], "fake")
+            self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], token)
+        self.assertIn("1-year token until", r.stderr)
+        self.assertNotIn(token, r.stdout + r.stderr)
 
     def test_powershell_setup_text(self):
         r = self.h.run("shell-init", "powershell")

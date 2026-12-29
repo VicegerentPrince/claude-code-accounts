@@ -7,7 +7,7 @@ from one account to another without logging out.**
 ![Python 3.9+, standard library only](https://img.shields.io/badge/python-3.9%2B%20stdlib-informational)
 ![Linux · macOS · Windows](https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey)
 [![tests](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml/badge.svg)](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml)
-![Tests: 146](https://img.shields.io/badge/tests-146%20passing-brightgreen)
+![Tests: 194](https://img.shields.io/badge/tests-194%20passing-brightgreen)
 
 ![/account-switch moves a running conversation from acme to globex: same history, other account](docs/img/switch.webp)
 
@@ -16,9 +16,14 @@ Claude Code keeps one sign-in, so switching means `/logout`, `/login`, and
 often asking someone for a one-time code, every single time, and you lose your
 place. `cca` fixes that:
 
-- **Sign in once per account, then switch freely.** No more codes, no more
-  logging out. Each account keeps its own sign-in in its own folder, so
-  nothing is copied, swapped or revoked.
+- **Sign in once per account, then switch freely.** No more logging out.
+  Each account keeps its own sign-in in its own folder, so nothing is copied
+  between accounts or revoked.
+- **One code a year, not one a month.** A Claude sign-in ends after about a
+  month, and renewing it takes another code from whoever owns the account.
+  Give the account a 1-year token once, and cca moves it to that before the
+  sign-in ends, in open sessions too: no "Your login expires" warning, and no
+  session that stops halfway.
 - **`/account-switch` keeps the conversation, and the session.** Inside
   Claude, switch to another account and the same session goes on there, with
   its full history, like `/effort`: nothing restarts (on Linux; elsewhere it
@@ -33,8 +38,6 @@ place. `cca` fixes that:
 - **/ commands that work even at a limit.** `/account-switch`, `/accounts`,
   `/account-map` and the others run on your computer, not the model, with
   typeahead, arrow-key lists and "did you mean" for typos.
-- **A sign-in that lasts.** Each account can get a 1-year token, and each one
-  has its own browser profile, so renewing a sign-in is usually one click.
 
 One Python file, standard library only. Linux and macOS (zsh or bash), and Windows (PowerShell).
 
@@ -87,6 +90,7 @@ in its own browser profile: Chrome, Chromium, Brave, Edge or Firefox.
 | Where Claude keeps a sign-in | file | Keychain (cca reads it with `security`; allow it once per account) | file |
 | Sign-in links open in the account's own browser profile | ✓ | ✓ | `cca browser <name>` opens that profile; links Claude opens go to your normal browser |
 | 1-year token | read off the screen | read off the screen | Claude shows it and you paste it |
+| The token takes over | before the sign-in ends, in open sessions too | once the sign-in has ended, in new sessions | once the sign-in has ended, in new sessions |
 | Shared folders | symbolic links | symbolic links | symbolic links with Developer Mode; otherwise junctions and hard links (no admin needed) |
 
 The test suite runs on all three on every push (the badge at the top).
@@ -99,12 +103,12 @@ cca map acme ~/work/acme        # plain `claude` in that folder now uses acme
 ```
 
 `cca add` opens a Chrome window with **acme's own browser profile**. You sign
-in there. If claude.ai sends a code, it goes to the client, and this is the one
-time you need them. The profile keeps that claude.ai sign-in, so later renewals
-are usually a single click with no code.
+in there. If claude.ai sends a code, it goes to the client.
 
-Then cca offers a **1-year token** (see below). Say yes only if the client is
-fine with it.
+Then cca offers a **1-year token**. If the client is fine with it, say yes: it's
+one more click now, and it saves asking them for another code every month (see
+[How long a sign-in lasts](#how-long-a-sign-in-lasts)). Every later `cca login
+acme` renews both with one code.
 
 ## Switching
 
@@ -155,11 +159,11 @@ Run `cca` (or `claude @`):
    1 ◆ default  5h 62% · week 80% left             you@example.com        signed in · 20 days left · 2 running
  ❯ 2 ◆ acme     5h 9% · week 95% left              ops@acme.com           signed in · 26 days left   ← here
    3 ◆ globex   5h 100% · week 71% left (3 h ago)  dev@globex.io          signed in · 3 days left
-   4 ◆ initech  limits not seen yet                peter@initech.example  1-year token only
+   4 ◆ initech  5h 64% · week 38% left             peter@initech.example  1-year token · 311 days left
 
      ops@acme.com · Acme Inc · team
      limits: 5-hour 9% left (resets 16:30) · weekly 95% left (resets Thu 09:00) · as of 12 min ago
-     sign-in until Dec 28 (26 days left) · 1-year token until Nov 30 2027
+     sign-in until Dec 28 (26 days left) · 1-year token until Nov 30 2027, which takes over by itself
      plain `claude` uses it in ~/work/acme · here because: folder ~/work/acme
 
   enter start   c continue last chat   r resume a chat   m always here   l sign in   q quit
@@ -192,7 +196,7 @@ matching accounts with their limits:
 | `/account-map [name \| --off]` | always use an account in this project |
 | `/account-global [name \| --off]` | the account for every project without a mapping |
 | `/account-use [name \| --off]` | this terminal's account, for the sessions after this one |
-| `/account-login [name]` | renews a sign-in in that account's own browser, then carries on |
+| `/account-login [name]` | renews the sign-in and the 1-year token in that account's own browser, then carries on |
 | `/account-add <name> [email]` | adds an account, then carries on |
 | `/account-rename <name> <new>` | renames an account |
 
@@ -256,6 +260,10 @@ which connectors (MCP servers) are waiting for a sign-in: empty records, with
 no token in them. A real connector sign-in on either side makes the session
 reopen instead, so none crosses over.
 
+If a seat ever goes missing under a running session (Claude Code then says "Not
+logged in" to everything), cca puts it back before the next message goes out, on
+the account the session was on.
+
 **When it reopens instead.** Then the session closes and the same conversation
 opens as the other account in the same terminal, in about a second and a half,
 and Claude Code asks the same question there:
@@ -267,8 +275,8 @@ and Claude Code asks the same question there:
 ```
 
 That's the way for your default account (its settings live outside its
-folder), an account running on its 1-year token (Claude Code reads that only
-when it starts), an account with a connector (MCP server) signed in, on either
+folder), an account with a 1-year token and no sign-in saved at all (Claude Code
+gets that token only when it starts), an account with a connector (MCP server) signed in, on either
 side (a session keeps those sign-ins in memory and would save them into the
 other account's folder), macOS and Windows (on macOS the sign-in is in the
 Keychain, filed under the folder), a session started before seats, and
@@ -324,7 +332,9 @@ Good to know:
   Claude can choose again.
 - **Don't switch with `/login` any more.** It overwrites the saved sign-in of
   whichever account the session is on, which brings the codes back. Use
-  `/account-switch`, and `/account-login` to renew.
+  `/account-switch`, and `/account-login` to renew: that makes a new 1-year token
+  too, which `/login` can't. If you do use it, cca notices the new sign-in, says
+  so when it's another person's, and tells you how to renew the year as well.
 - **The first reply after a switch is slower and costs more.** The new account
   has no cache of the conversation yet, so it reads all of it once.
 - **Where it reopens, switch between replies.** The session closes the way
@@ -390,6 +400,14 @@ cca does this on Linux, where it has checked that lock against Claude Code 2.1.
 On macOS and Windows it uses the token while it's fresh and leaves renewing to
 Claude Code. Renewing doesn't extend the sign-in itself (see below).
 
+An account on its 1-year token can't make that request: Anthropic doesn't answer
+it for tokens. So cca has Claude Code answer one word on the account and reads the
+limits off the answer, as Claude Code does itself when a session starts. That is a
+message, if a tiny one (about 500 Haiku tokens; it starts a 5-hour window when none
+is running), so cca sends it only when you look at the figures, at most every 15
+minutes, and not while a limit is used up. Desktop
+widgets (`cca usage --json`) never cause one: they show what the last reply said.
+
 When an account can't be checked (offline, its sign-in ended), cca shows the
 newest figures it has, with their age, like `(3 h ago)`, and `cca usage` says
 why. Those come from the status line: Claude Code hands it the limits each reply
@@ -410,28 +428,71 @@ rest.
 
 ## How long a sign-in lasts
 
-- **The sign-in** (what `cca add` and `cca login` make) lasts about 28 to 30 days
-  from when you signed in. Claude Code's refreshes don't extend it. `cca ls`
-  shows each end date, and cca warns a week ahead. If an account's sign-in has
-  ended and it has no token, starting it offers to sign in on the spot.
-- **Renewing:** `cca login acme`, or `/account-login acme` inside Claude. It
-  opens acme's own browser profile, which normally still holds the claude.ai
-  sign-in, so it's one click and no code. claude.ai's own sign-in in that
-  profile has its own lifetime that cca can't extend. If it has run out,
-  claude.ai asks for a code again.
-- **The 1-year token** (`claude setup-token`) is made in the same browser, one
-  more click and no code. When an account's sign-in has ended, cca uses the
-  token automatically. Its limits:
-  - Chat only: **Claude in Chrome and claude.ai connectors are off** in a token
-    session. `cca login` brings them back.
-  - Some organisations don't allow these tokens. cca says so if that happens.
-  - **The account's owner can see it at claude.ai/settings/claude-code and
-    revoke it.** It outlives the code-by-email step, so ask the client before
-    you make one.
-  - cca reads the token off Claude's screen. If it can't, it asks you to paste
-    it (hidden). It then checks the token with one tiny request before saving
-    it (`~/.claude-accounts/accounts/<name>/token`, mode 600). The token is
-    never printed.
+**The sign-in** (what `cca add` and `cca login` make) lasts about 28 to 30 days
+from when you signed in. Claude Code's refreshes don't extend it, and Anthropic
+may end it up to 3 days early, which is when Claude Code starts to say "Your
+login expires in N days". Renewing it (`cca login acme`, or `/account-login acme`
+inside Claude) is a whole new sign-in: claude.ai can ask for one even while acme's
+browser profile is still signed in there, and mails a code to the account's owner.
+
+**The 1-year token** is how you ask for that code once a year instead. `cca add`
+offers to make one right after the sign-in (`claude setup-token`, one more click
+in the same browser). From then on cca does the rest (this is Linux; macOS and
+Windows below):
+
+- **A little over 3 days before the sign-in ends, the token takes its place.**
+  Same plan, same models, same limits, and no warning. An open session goes on
+  without a restart and says so in one line.
+- **You don't have to start the account for that.** Any cca command looks after
+  every account in the background, and so does every open session, each 5
+  minutes.
+- **Nothing is replaced on faith.** cca first has Claude Code answer one word on
+  the token. If Anthropic doesn't take it, the sign-in stays and cca says so.
+- **If a sign-in ends early, while Claude works,** that session has cca put the
+  token in and carries on by itself.
+- **One code renews both.** Whenever you have a code from the owner, `cca login
+  acme` (or `/account-login` inside Claude) signs in for the month and then makes a
+  new token in the old one's place: one click on Authorize, no other code. So
+  you're on the full sign-in while it lasts and on the token after that, and the
+  year starts again each time. The old token is replaced only once the new one
+  works. One made in the last week stays, and `--no-token` renews only the month.
+- **The token's own end:** cca warns a month ahead.
+- **A token is only ever used for the person who made it.** Sign someone else in to
+  the account and cca asks for a new one.
+
+What to know before you make one:
+
+- **Claude in Chrome, claude.ai connectors, artifacts and Remote Control need a
+  normal sign-in**, so they're off while an account is on its token. `cca login
+  acme` brings them back for about 25 days, with a code. If you use Chrome a lot,
+  keep one account whose codes reach you on a normal sign-in and start that work
+  there (`claude @me`). Claude Code decides about Chrome when a session starts, so
+  a conversation from a token account gets it with `/exit` and `claude @me -c`, not
+  with `/account-switch`. Ask for Chrome on a token, and Claude tells you this.
+- **Your own Chrome works on a token too, another way.** Install Microsoft's
+  [playwright-cli](https://github.com/microsoft/playwright-cli) with its skill, and
+  its [extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)
+  in the Chrome profile Claude should use. It needs no claude.ai sign-in. When it's
+  installed, cca tells Claude to use it in sessions on a token (you click Allow in
+  Chrome), and gives each session a connection of its own that ends after half an
+  hour without a command. Allowing one lets that session read the whole browser
+  profile, so allow only what you'd do yourself.
+- The rest stays. Side by side on Claude Code 2.1.358, a token session had the
+  same model, plan, limits, plugins, agents and advisor as a normal one, and voice
+  dictation works.
+- **The account's owner can see the token at claude.ai/settings/claude-code and
+  revoke it.** It outlives the code-by-email step, so ask the client first.
+- Some organisations don't allow these tokens. cca says so if that happens.
+- cca reads the token off Claude's screen. If it can't, it asks you to paste it
+  (hidden). It checks the token with one tiny request before saving it
+  (`~/.claude-accounts/accounts/<name>/token`, mode 600), and never prints it.
+- On macOS and Windows cca can't put the token in the sign-in's place, so it
+  takes over once the sign-in has ended, in sessions you start after that. Claude
+  Code gets it through `CLAUDE_CODE_OAUTH_TOKEN` there and doesn't know the plan,
+  so it may start on another model than you're used to: `/model` sets yours.
+
+An account with no token: `cca ls` shows when its sign-in ends, cca warns a week
+ahead, and starting it after that offers to sign in on the spot.
 
 ## What's shared and what isn't
 
@@ -471,7 +532,12 @@ because Claude would then write an account's changes into your own settings.
   can't pick up theirs.
 - Signing in as the wrong person is caught: the wrong email, your own default
   account, or an email another account already uses. cca warns you, and unless
-  you choose to keep that sign-in, removes it from this computer.
+  you choose to keep that sign-in, removes it from this computer and puts back
+  the one the account had.
+- When a 1-year token takes over, cca writes one file, the account's own
+  `.credentials.json`, while holding both locks Claude Code takes for it, onto a
+  fresh read: connectors signed in there stay, and a sign-in made in the
+  meantime is never overwritten.
 - The account's browser window is closed after a sign-in only if cca opened
   it. It's found by the profile's `SingletonLock`, checked against the files the
   process has open, so a stale lock never closes anything else.
@@ -493,8 +559,12 @@ because Claude would then write an account's changes into your own settings.
                              helpers and the / commands' mod, rewritten whenever cca runs
   run/                       notes the shell reads to carry a conversation on (gone in seconds)
   seats/<pid>                Linux: each session's link to its account's folder, which
-                             /account-switch turns (gone once no Claude uses it), and
-                             .<pid>.seen, the limits its status line showed last
+                             /account-switch turns (gone a day after the session, once
+                             nothing uses it), .<pid>.at, where it leads, and .<pid>.seen,
+                             the limits its status line showed last
+  stray/                     what a session saved while its seat was missing, apart from
+                             its conversation, which goes back to your history
+  cache/claude.json          whether this Claude Code takes a token saved as a sign-in
   accounts/<name>/
     account.json             email, organisation, plan, token dates (no secrets)
     claude/                  the account's Claude config folder (CLAUDE_CONFIG_DIR)
@@ -532,6 +602,20 @@ are what cca relies on:
   link). The `projects/` folder still holds conversations and memory.
 - `CLAUDECODE=1` is still set inside sessions. Plain `claude` uses it to stay
   on the session's account.
+- The 1-year token in the sign-in's place (Linux):
+  - Claude Code takes a `claudeAiOauth` entry in `.credentials.json` that has an
+    access token, `expiresAt` and the scope `user:inference` but no refresh token,
+    and an open session reads the file again before its next message.
+  - When a sign-in ends, Claude Code empties its tokens and leaves the rest
+    (whose account, which plan).
+  - `claude -p … --output-format stream-json` prints the limits
+    (`rate_limit_event`) and a `result` with `is_error` and `api_error_status`.
+  - A turn that fails on its sign-in reaches the mod as `classic.StopFailure`
+    with `authentication_failed`, and `$.prompt.submit` carries the session on.
+    `prompt.compose` lets it tell Claude what a token can't do.
+  - cca asks each new version once, with `claude auth status`, whether it still
+    takes a saved token. If it doesn't, sessions get theirs the documented way,
+    through `CLAUDE_CODE_OAUTH_TOKEN` (`cca acme --token` does that at any time).
 - Switching in place (Linux):
   - Claude Code reads its sign-in from `$CLAUDE_CONFIG_DIR/.credentials.json`
     when it needs it and follows a link there; `CLAUDE_CONFIG_DIR` set to a
@@ -541,6 +625,8 @@ are what cca relies on:
   - After the account under a session changes, the next message is held and
     the one after asks "Copy to <account> and continue", which copies the
     conversation and sends it on the new account in the same session.
+  - The mod's `prompt.submit` and `turn.start` hooks run before Claude Code
+    reads the sign-in, so a seat put back there is in time.
 - For the / commands:
   - Plugin folders load from `CLAUDE_CODE_PLUGIN_DIRS`. The mod's commands
     are registered with `$.command.register` and answered by a `command.run`
@@ -563,7 +649,7 @@ are what cca relies on:
 python3 -m unittest discover -s tests -v
 ```
 
-146 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
+194 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
 browsers, in a throwaway home folder. They don't use the network or touch your
 real setup.
 
@@ -594,8 +680,11 @@ only accounts you're allowed to use, and follow each account's and each
 organisation's terms. A 1-year token is visible to, and can be revoked by,
 the account's owner at claude.ai/settings/claude-code.
 
-**Does it send anything anywhere?** No. cca makes no network requests of its
-own. Claude Code signs in and talks to Anthropic as it always does.
+**Does it send anything anywhere?** Only to Anthropic, as the account in
+question. cca asks for each account's limits (renewing its sign-in for that, as
+Claude Code does; `CCA_OFFLINE=1` turns it off), and tries a 1-year token with one
+word before using it. The rest is Claude Code talking to Anthropic as it always
+does.
 
 **Will it touch my own `~/.claude`?** Your default account is left exactly as
 it is. cca adds its / command files to `~/.claude/commands` (removed again by

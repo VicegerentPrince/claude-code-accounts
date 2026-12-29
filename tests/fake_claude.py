@@ -9,7 +9,10 @@ lines in $FAKE_LOG, and imitates:
   auth login           opens $BROWSER, then saves a fake sign-in
   setup-token          opens $BROWSER, then draws the token the way Claude's UI
                        does: only the cells that changed since the last frame
-  -p                   succeeds only with CLAUDE_CODE_OAUTH_TOKEN == $FAKE_VALID_TOKEN
+  -p                   succeeds only with the token $FAKE_VALID_TOKEN, in CLAUDE_CODE_OAUTH_TOKEN or saved
+                       as the sign-in, and answers in stream-json when asked to, with the plan limits.
+                       $FAKE_ANSWER: "limit" (accepted, at its weekly limit) or "offline".
+                       $FAKE_IGNORES_SAVED_TOKEN: a version that takes a saved sign-in only with a refresh token
   anything else        an interactive session (sleeps $FAKE_SESSION_SLEEP). Its
                        session id is --resume's, or a new one. With
                        $FAKE_TRANSCRIPT it saves a line of conversation under
@@ -34,7 +37,8 @@ global_json = os.path.join(cfg, ".claude.json") if custom else os.path.join(home
 creds_path = os.path.join(cfg, ".credentials.json")
 KEYS = ("CLAUDE_CONFIG_DIR", "BROWSER", "CCA_ACCOUNT", "CCA_ACCOUNT_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_API_KEY", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "KEEP_ME", "CCA_USE", "CCA_SHELL",
-        "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_REMOTE_MEMORY_DIR")
+        "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CCA_ON_TOKEN",
+        "PLAYWRIGHT_CLI_SESSION", "PLAYWRIGHT_MCP_IDLE_TIMEOUT")
 
 
 def record(kind, **extra):
@@ -129,6 +133,11 @@ def setup_token():
     sys.stdout.flush()
     out = []
     open_browser("https://claude.com/cai/oauth/authorize?code=true&scope=user%3Ainference")
+    if mode == "wait":   # for a click that never comes. One Ctrl-C doesn't end the real one either
+        import tty
+        tty.setraw(0)
+        time.sleep(20)
+        sys.exit(0)
     time.sleep(0.2)
     heading = "Your OAuth token (valid for 1 year):" if mode != "garbled" else "Here it is:"
     frame2 = ["", "✔ Long-lived authentication token created", "", heading, "", token, "",
@@ -146,8 +155,10 @@ if args[:2] == ["auth", "status"]:
     c = load(creds_path, {}).get("claudeAiOauth") or {}
     oa = load(global_json, {}).get("oauthAccount") or {}
     exp = c.get("refreshTokenExpiresAt")
+    record("auth-status")
     print(json.dumps({
-        "loggedIn": bool(c.get("refreshToken")), "authMethod": "claude.ai" if c else "none",
+        "loggedIn": bool(c.get("refreshToken") or c.get("accessToken") and not os.environ.get("FAKE_IGNORES_SAVED_TOKEN")),
+        "authMethod": "claude.ai" if c else "none",
         "email": oa.get("emailAddress"), "orgName": oa.get("organizationName"),
         "subscriptionType": c.get("subscriptionType"), "configDirectory": cfg,
         "loginExpiresAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(exp / 1000)) if exp else None,
@@ -162,17 +173,22 @@ if args[:2] == ["auth", "login"]:
     if os.environ.get("FAKE_LOGIN_FAIL"):
         print("Login failed")
         sys.exit(1)
+    if os.environ.get("FAKE_LOGIN_CANCEL"):   # Ctrl-C, or the browser closed: 2.1.358 exits 0 all the same
+        sys.exit(0)
     now = time.time() * 1000
     days = float(os.environ.get("FAKE_LOGIN_DAYS", "28"))
     creds = load(creds_path, {})
     creds["claudeAiOauth"] = {
         "accessToken": "fake-access-SECRET", "refreshToken": "fake-refresh-SECRET",
         "expiresAt": now + 8 * 3600 * 1000, "refreshTokenExpiresAt": now + days * 86400 * 1000,
-        "scopes": ["user:inference", "user:profile"], "subscriptionType": "max"}
+        "scopes": ["user:inference", "user:profile"], "subscriptionType": "max",
+        "rateLimitTier": "default_claude_max_5x", "subscriptionTypeSource": "sign_in",
+        "accountUuid": "fake-account", "organizationUuid": "fake-org"}
     save(creds_path, creds)
     g = load(global_json, {})
     g["oauthAccount"] = {"emailAddress": os.environ.get("FAKE_LOGIN_EMAIL") or email or "someone@example.test",
-                         "organizationName": os.environ.get("FAKE_LOGIN_ORG") or "Fake Org"}
+                         "organizationName": os.environ.get("FAKE_LOGIN_ORG") or "Fake Org",
+                         **({"accountUuid": os.environ["FAKE_LOGIN_UUID"]} if os.environ.get("FAKE_LOGIN_UUID") else {})}
     save(global_json, g)
     print("Login successful.")
     sys.exit(0)
@@ -181,13 +197,38 @@ if args[:1] == ["setup-token"]:
     setup_token()
 
 if "-p" in args:
-    record("print")
-    tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-    if tok and tok == os.environ.get("FAKE_VALID_TOKEN"):
-        print("ok")
-        sys.exit(0)
-    print("Invalid API key · Please run /login", file=sys.stderr)
-    sys.exit(1)
+    saved = load(creds_path, {}).get("claudeAiOauth") or {}
+    record("print", signin=saved, seeded=load(global_json, None))
+    if os.environ.get("FAKE_IGNORES_SAVED_TOKEN") and not saved.get("refreshToken"):
+        saved = {}
+    tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or saved.get("accessToken")
+    mode = os.environ.get("FAKE_ANSWER")
+    if mode == "offline":
+        time.sleep(float(os.environ.get("FAKE_OFFLINE_SECONDS", "0") or 0))
+        mode, code, said, more = "failed", 1, "API Error: Unable to connect to API (ConnectionRefused)", {
+            "is_error": True, "api_error_status": None}
+    elif not tok:
+        mode, code, said, more = "failed", 1, "Not logged in · Please run /login", {
+            "is_error": True, "api_error_status": None, "api_error": "no_credential"}
+    elif tok not in os.environ.get("FAKE_VALID_TOKEN", "").split(","):
+        mode, code, said, more = "failed", 1, "Failed to authenticate. API Error: 401 OAuth access token is invalid.", {
+            "is_error": True, "api_error_status": 401}
+    elif mode == "limit":
+        code, said, more = 1, "You've hit your weekly limit · resets Jan 1, 2099, 7pm (Asia/Karachi)", {
+            "is_error": True, "api_error_status": 429, "api_error": "usage_limit_reached"}
+    else:
+        code, said, more = 0, "ok", {"is_error": False, "api_error_status": None}
+    if "stream-json" not in args:
+        print(said, file=sys.stderr if code else sys.stdout)
+        sys.exit(code)
+    print(json.dumps({"type": "system", "subtype": "init", "apiKeySource": "none"}))
+    if mode != "failed":
+        windows = {"seven_day": {"utilization": 1, "resetsAt": 4071427200, "status": "rejected"}} if mode == "limit" else {
+            "five_hour": {"utilization": 0.06, "resetsAt": 4070926800, "status": "allowed"},
+            "seven_day": {"utilization": 0.29, "resetsAt": 4071427200, "status": "allowed"}}
+        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": windows}}))
+    print(json.dumps({"type": "result", "subtype": "success", "result": said, **more}))
+    sys.exit(code)
 
 sid = args[args.index("--resume") + 1] if "--resume" in args[:-1] else str(uuid.uuid4())
 record("session", sid=sid)

@@ -13,6 +13,7 @@ import unittest
 if os.name == "nt":   # this suite drives zsh, bash and pseudo-terminals; test_portable covers Windows
     raise unittest.SkipTest("POSIX-only suite (tests/test_portable.py runs on Windows)")
 
+import contextlib
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -36,6 +37,10 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 CCA = Path(os.environ.get("CCA_UNDER_TEST") or ROOT / "cca")
+# Run from inside a Claude session, the suite inherits that session's variables, and what cca installs trusts
+# them: made-up limits once landed in the real account the session was on. Every test sets its own.
+for _k in [k for k in os.environ if k.startswith(("CLAUDE", "CCA_", "ANTHROPIC_"))]:
+    del os.environ[_k]
 FAKE = ROOT / "tests" / "fake_claude.py"
 PY = sys.executable
 TOKEN = "sk-ant-oat01-" + "Ab3_dE-fG7hIjK9lMnOp2qRsTuV4wXyZ0aBcDeF5gHiJkL6mNoPqR8sTuVwX1yZaBcDeFgHiJ_kLmN-oPqRsTuVwXyZAA"
@@ -176,6 +181,7 @@ class Sandbox:
             "FAKE_TOKEN": TOKEN, "FAKE_VALID_TOKEN": TOKEN, "CCA_CHROME": "google-chrome",
             "CCA_ZSHRC": str(self.home / ".zshrc"), "CCA_NO_KEYCHAIN": "1", "CCA_OFFLINE": "1",
             "CCA_SEATS": "0",   # SeatTests turn seats on
+            "CCA_HIDDEN": "0",  # this computer's own Claude sessions, when the tests can't look into them
         }
         env.update({k: v for k, v in extra.items() if v is not None})
         return env
@@ -453,18 +459,20 @@ class CliTests(unittest.TestCase):
         c["claudeAiOauth"]["refreshTokenExpiresAt"] = (time.time() - 3600) * 1000
         p.write_text(json.dumps(c))
 
-    def test_falls_back_to_the_1_year_token_when_the_sign_in_ends(self):
+    def test_an_account_with_no_sign_in_saved_gets_its_token_through_the_environment(self):
+        # nothing there says whose it is or on which plan, so Claude Code reads the token itself
         sb = self.sb
         sb.add()
         self._save_token()
-        self._end_signin()
+        (sb.acct("acme") / "claude" / ".credentials.json").unlink()
         r = sb.run("acme")
         self.assertEqual(r.returncode, 0, r.stderr)
         s = sb.records("session")[-1]
         self.assertEqual(s["env"]["CLAUDE_CODE_OAUTH_TOKEN"], TOKEN)
-        self.assertIn("1-year token", r.stderr)
-        self.assertIn("cca login acme", r.stderr)
+        self.assertIn("1-year token until", r.stderr)
+        self.assertIn("Need them? cca login acme", r.stderr)
         self.assertNotIn(TOKEN, r.stderr + r.stdout)
+        self.assertFalse((sb.acct("acme") / "claude" / ".credentials.json").exists())
 
     def test_sign_in_wins_while_it_lasts_and_token_can_be_forced(self):
         sb = self.sb
@@ -488,10 +496,43 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("sign-in ended", r.stderr)
 
-    def test_warns_a_week_before_the_sign_in_ends(self):
-        self.sb.add(FAKE_LOGIN_DAYS="3")
+    def test_without_a_token_it_warns_a_week_before_the_sign_in_ends(self):
+        self.sb.add(FAKE_LOGIN_DAYS="6")
         r = self.sb.run("acme")
-        self.assertIn("sign-in ends in 3 days", r.stderr)
+        self.assertIn("sign-in ends in 6 days", r.stderr)
+        self.assertIn("it has no 1-year token", r.stderr)
+        self.sb.run("login", "acme", FAKE_LOGIN_DAYS="2")   # Anthropic may end it any time in its last 3 days
+        self.assertIn("sign-in ends any time now, by", self.sb.run("acme").stderr)
+
+    def test_with_a_token_there_is_nothing_to_warn_about(self):
+        self.sb.add(FAKE_LOGIN_DAYS="6")
+        self._save_token()
+        r = self.sb.run("acme")
+        self.assertNotIn("! ", r.stderr)
+        self.assertNotIn("cca login", r.stderr)
+
+    def test_a_cancelled_sign_in_is_not_called_a_success(self):
+        # `claude auth login` exits 0 on Ctrl-C too, and the account was signed in before
+        sb = self.sb
+        sb.add()
+        before = (sb.acct("acme") / "claude" / ".credentials.json").read_text()
+        r = sb.run("login", "acme", FAKE_LOGIN_CANCEL="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Sign-in didn't finish. 'acme' keeps the sign-in it had.", r.stderr)
+        self.assertNotIn("is signed in as", r.stderr)
+        self.assertEqual((sb.acct("acme") / "claude" / ".credentials.json").read_text(), before)
+
+    def test_signing_in_as_the_wrong_person_gives_the_sign_in_before_it_back(self):
+        sb = self.sb
+        sb.add()
+        cfg = sb.acct("acme") / "claude"
+        before = json.loads((cfg / ".credentials.json").read_text())
+        r = sb.run("login", "acme", FAKE_LOGIN_EMAIL="someone.else@other.test", FAKE_LOGIN_DAYS="9")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("which has the one before it again", r.stderr)
+        self.assertEqual(json.loads((cfg / ".credentials.json").read_text()), before)
+        self.assertEqual(json.loads((cfg / ".claude.json").read_text())["oauthAccount"]["emailAddress"], "ops@acme.test")
+        self.assertEqual(sb.run("acme").returncode, 0)
 
     def test_wrong_email_is_not_kept(self):
         sb = self.sb
@@ -1285,6 +1326,517 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(self.m.usage_rank(u), 9)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "elsewhere the token goes through the environment")
+class TakeoverTests(unittest.TestCase):
+    """The 1-year token takes a sign-in's place before it ends, so nobody is asked for a code."""
+
+    def setUp(self):
+        self.sb = Sandbox()
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def account(self, name="acme", days=2.0, token=TOKEN, verified=True, **meta):
+        """An account `days` before its sign-in ends (0: Anthropic has ended it), with a 1-year token."""
+        self.sb.add(name, f"ops@{name}.test", FAKE_LOGIN_DAYS=str(days or 1))
+        a = self.sb.acct(name)
+        if not days:
+            self.end(name)
+        if token:
+            (a / "token").write_text(token + "\n")
+            (a / "token").chmod(0o600)
+            m = json.loads((a / "account.json").read_text())
+            m["token"] = {"created": time.time(), "expires": time.time() + 300 * 86400, "verified": verified,
+                          "valid_for": "1 year", **meta}
+            (a / "account.json").write_text(json.dumps(m))
+        return a
+
+    def creds(self, name="acme"):
+        return json.loads((self.sb.acct(name) / "claude" / ".credentials.json").read_text())
+
+    def signin(self, name="acme"):
+        return self.creds(name)["claudeAiOauth"]
+
+    def edit(self, change, name="acme"):
+        d = self.creds(name)
+        change(d)
+        (self.sb.acct(name) / "claude" / ".credentials.json").write_text(json.dumps(d))
+
+    def end(self, name="acme"):
+        """What Claude Code leaves of a sign-in Anthropic has ended."""
+        self.edit(lambda d: d["claudeAiOauth"].update(accessToken="", refreshToken="", expiresAt=0,
+                                                      loginEnded="time_limit"), name)
+
+    def token(self, name="acme"):
+        return json.loads((self.sb.acct(name) / "account.json").read_text())["token"]
+
+    def run_(self, *args, **env):
+        return self.sb.run(*args, **{"CCA_OFFLINE": "0", **env})
+
+    def asked(self):
+        return self.sb.records("print")
+
+    def keep(self, how, name="acme", **env):
+        """What cca's mod runs in a session on the account."""
+        r = self.run_("keep", how, CLAUDE_CONFIG_DIR=str(self.sb.acct(name) / "claude"),
+                      CLAUDE_CODE_SESSION_ID="11111111-2222-4333-8444-555555555555", CLAUDE_PID="1", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_the_token_takes_over_before_the_sign_in_ends(self):
+        a = self.account(verified=False)
+        self.edit(lambda d: d.update(mcpOAuth={"server": {"accessToken": "mcp-SECRET"}}))
+        was = self.signin()
+        r = self.run_("acme", CLAUDE_CODE_PLUGIN_DIRS="/some/mod")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        o = self.signin()
+        self.assertEqual(o, {"accessToken": TOKEN, "refreshToken": None, "expiresAt": o["expiresAt"],
+                             "scopes": ["user:inference"], "subscriptionType": "max",
+                             "subscriptionTypeSource": "sign_in", "rateLimitTier": "default_claude_max_5x",
+                             "accountUuid": was["accountUuid"], "organizationUuid": was["organizationUuid"]})
+        self.assertAlmostEqual(o["expiresAt"] / 1000, self.token()["expires"], delta=1)
+        self.assertEqual(self.creds()["mcpOAuth"], {"server": {"accessToken": "mcp-SECRET"}})
+        f = a / "claude" / ".credentials.json"
+        self.assertEqual((oct(f.stat().st_mode & 0o777), "\n" in f.read_text()), ("0o600", False))
+        self.assertEqual([p.name for p in (a / "claude").glob("*.lock*")] + [p.name for p in a.glob("claude.lock")], [])
+        # the session runs on it as its sign-in: nothing in the environment, nothing to warn about
+        self.assertIsNone(self.sb.records("session")[-1]["env"]["CLAUDE_CODE_OAUTH_TOKEN"])
+        self.assertIn("so its 1-year token takes over", r.stderr)
+        self.assertIn("1-year token until", r.stderr)
+        self.assertNotIn("! ", r.stderr)
+        self.assertNotIn(TOKEN, r.stdout + r.stderr)
+        # it was asked about once, in the very shape it was saved in, without this session's mods
+        self.assertEqual([x["signin"] for x in self.asked()], [o])
+        self.assertEqual(self.asked()[0]["env"]["CLAUDE_CODE_PLUGIN_DIRS"], None)
+        self.assertNotIn(str(a), self.asked()[0]["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertTrue(self.token()["verified"])
+        self.assertNotIn("takes over", self.run_("acme").stderr)
+        self.assertEqual(len(self.asked()), 1)   # and never again
+
+    def test_a_sign_in_with_time_left_stays(self):
+        self.account(days=4)
+        before = self.creds()
+        self.assertIn("sign-in until", self.run_("acme").stderr)
+        self.assertEqual((self.creds(), self.asked()), (before, []))
+
+    def test_a_token_anthropic_refuses_never_replaces_a_sign_in(self):
+        self.account()
+        before = self.creds()
+        r = self.run_("acme", FAKE_VALID_TOKEN="another")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.creds(), before)
+        self.assertIn("Anthropic no longer takes its 1-year token", r.stderr)
+        self.assertEqual(len(self.asked()), 3)   # twice, and once the documented way; then not at every start
+        self.run_("acme", FAKE_VALID_TOKEN="another")
+        self.assertEqual(len(self.asked()), 3)
+        self.assertIn("no longer accepted", self.run_("ls", CCA_OFFLINE="1").stdout)
+
+    def test_a_refused_token_gets_another_chance_before_anyone_is_asked_for_a_code(self):
+        self.account(days=0, refused=time.time() - 9000, checked=time.time() - 9000)
+        self.assertEqual(self.run_("acme").returncode, 0)
+        self.assertEqual(self.signin()["accessToken"], TOKEN)
+        self.assertNotIn("refused", self.token())
+
+    def test_with_no_answer_the_sign_in_stays_until_the_next_try(self):
+        self.account()
+        before = self.creds()
+        self.assertEqual(self.run_("acme", FAKE_ANSWER="offline").returncode, 0)
+        self.assertEqual((self.creds(), len(self.asked())), (before, 1))
+        self.assertAlmostEqual(self.token()["retry"], time.time() + 900, delta=60)
+        self.run_("acme")
+        self.assertEqual((self.creds(), len(self.asked())), (before, 1))   # not at every start
+        a = self.sb.acct("acme") / "account.json"
+        m = json.loads(a.read_text())
+        m["token"]["retry"] = time.time() - 1
+        a.write_text(json.dumps(m))
+        self.run_("acme")
+        self.assertEqual(self.signin()["accessToken"], TOKEN)
+        self.assertNotIn("retry", self.token())
+
+    def test_a_sign_in_that_has_ended_goes_straight_on_a_token_that_worked_before(self):
+        self.account(days=0)
+        r = self.run_("acme", CCA_OFFLINE="1")   # no need to ask anyone
+        self.assertEqual((r.returncode, self.asked()), (0, []), r.stderr)
+        self.assertEqual((self.signin()["accessToken"], self.signin()["accountUuid"]), (TOKEN, "fake-account"))
+        self.assertNotIn("loginEnded", self.signin())
+
+    def test_a_token_at_its_weekly_limit_still_counts(self):
+        self.account(verified=False)
+        self.run_("acme", FAKE_ANSWER="limit")
+        self.assertEqual(self.signin()["accessToken"], TOKEN)
+
+    def test_any_command_looks_after_every_account(self):
+        self.account()
+        self.account("globex")
+        self.account("initech", days=20)
+        far = self.creds("initech")
+        self.run_("which")
+        end = time.time() + 20
+        while time.time() < end and not all("since" in self.token(n) for n in ("acme", "globex")):
+            time.sleep(0.1)
+        self.assertEqual([self.signin(n)["accessToken"] for n in ("acme", "globex")], [TOKEN, TOKEN])
+        self.assertEqual(self.creds("initech"), far)
+
+    def test_a_sign_in_made_meanwhile_is_never_overwritten(self):
+        a = self.account()
+        m = load_module()
+        m.CCA_HOME = self.sb.cca_home
+
+        def signs_in_meanwhile(acct, timeout=75):
+            self.edit(lambda d: d["claudeAiOauth"].update(accessToken="new", refreshToken="new",
+                                                          refreshTokenExpiresAt=(time.time() + 28 * 86400) * 1000))
+            return True, None, "ok"
+        m.check_token = signs_in_meanwhile
+        self.assertFalse(m.take_over(m.Account("acme")))
+        self.assertEqual(self.signin()["refreshToken"], "new")
+        self.assertEqual([p.name for p in a.rglob("*.lock") if p.is_dir()], [])
+
+    def test_a_sign_in_being_renewed_is_left_alone(self):
+        a = self.account()
+        before = self.creds()
+        m = load_module()
+        m.CCA_HOME = self.sb.cca_home
+        (a / "claude" / ".oauth_refresh.lock").mkdir()   # a session renewing it
+        held = m.signin_held
+        m.signin_held = lambda acct, wait=15: held(acct, 0.2)
+        m.check_token = lambda acct, timeout=75: (True, None, "ok")
+        self.assertFalse(m.take_over(m.Account("acme")))
+        self.assertEqual(self.creds(), before)
+        self.assertAlmostEqual(self.token()["retry"], time.time() + 60, delta=30)
+        self.assertTrue((a / "claude" / ".oauth_refresh.lock").is_dir())
+
+    def test_a_new_token_replaces_the_one_the_account_runs_on(self):
+        self.account(days=0, token="sk-ant-oat01-" + "o" * 60)
+        self.run_("acme", CCA_OFFLINE="1")
+        self.assertTrue(self.signin()["accessToken"].endswith("ooo"))
+        code, out = run_pty([PY, str(CCA), "token", "acme"], self.sb.env(CCA_OFFLINE="0"), str(self.sb.home))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.signin()["accessToken"], TOKEN)
+
+    def test_a_sign_in_brings_an_account_back_from_its_token(self):
+        self.account()
+        self.run_("acme")
+        r = self.run_("login", "acme", FAKE_LOGIN_CANCEL="1")
+        self.assertIn("Sign-in didn't finish. 'acme' goes on with its 1-year token.", r.stderr)
+        self.assertEqual(self.signin()["accessToken"], TOKEN)
+        r = self.run_("login", "acme")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.signin()["refreshToken"], "fake-refresh-SECRET")
+        self.assertNotIn("since", self.token())
+        self.assertIn("sign-in until", self.run_("acme").stderr)
+
+    def login(self, *args, valid=TOKEN, steps=(), **env):
+        code, out = run_pty([PY, str(CCA), "login", "acme", *args],
+                            self.sb.env(CCA_OFFLINE="0", FAKE_VALID_TOKEN=valid, **env), str(self.sb.home), steps=steps)
+        self.assertEqual(code, 0, out)
+        return out
+
+    def test_one_code_renews_the_month_and_the_year(self):
+        old = "sk-ant-oat01-" + "o" * 95
+        both, month = f"{TOKEN},{old}", 30 * 86400
+        a = self.account(days=20, token=old, created=time.time() - month, expires=time.time() + 365 * 86400 - month)
+        out = self.login(valid=both)
+        self.assertIn("Its 1-year token still works (until ", out)
+        self.assertIn("Now the year, with the same code", out)
+        self.assertNotIn("Make a 1-year token now?", out)   # its owner agreed to one before
+        self.assertEqual((a / "token").read_text().strip(), TOKEN)
+        self.assertGreater(self.token()["expires"], time.time() + 364 * 86400)
+        self.assertEqual(self.signin()["refreshToken"], "fake-refresh-SECRET")   # the month first, the year after it
+        out = self.login(valid=both)
+        self.assertIn("Its 1-year token is new as well (until ", out)   # made this week: it stays
+        self.assertEqual(len(self.sb.records("setup-token")), 1)
+
+    def test_a_sign_in_on_an_account_that_runs_on_its_token_renews_both_too(self):
+        old = "sk-ant-oat01-" + "o" * 95
+        a = self.account(days=0, token=old, created=time.time() - 200 * 86400)
+        self.run_("ls", FAKE_VALID_TOKEN=old)
+        for _ in range(50):
+            if self.signin()["accessToken"] == old:
+                break
+            time.sleep(0.1)
+        out = self.login(valid=f"{TOKEN},{old}")
+        self.assertIn("This sign-in lasts until", out)
+        self.assertEqual((a / "token").read_text().strip(), TOKEN)
+        self.assertEqual(self.signin()["refreshToken"], "fake-refresh-SECRET")
+        self.assertNotIn("since", self.token())
+
+    def test_a_new_token_that_doesnt_come_leaves_the_old_one(self):
+        old = "sk-ant-oat01-" + "o" * 95
+        a = self.account(days=20, token=old, created=time.time() - 30 * 86400)
+        out = self.login(valid=old, steps=[("Enter to skip): ", "\n")], FAKE_SETUP_MODE="garbled")
+        self.assertIn("No new token: 'acme' keeps the one it has, until ", out)
+        out = self.login(valid=old, steps=[("Save it anyway?", "n\n")])   # Anthropic doesn't take the new one
+        self.assertEqual((a / "token").read_text().strip(), old)
+        self.assertNotIn("refused", self.token())
+        self.login("--no-token", valid=old)   # only the month
+        self.assertEqual((a / "token").read_text().strip(), old)
+
+    def test_a_token_its_owner_revoked_is_asked_about_after_a_sign_in(self):
+        a = self.account(days=20, token="sk-ant-oat01-" + "o" * 95, created=time.time() - 30 * 86400)
+        out = self.login(steps=[("Make a 1-year token now?", "y\n")])
+        self.assertIn("Anthropic no longer takes 'acme''s 1-year token.", out)
+        self.assertNotIn("still works", out)
+        self.assertEqual((a / "token").read_text().strip(), TOKEN)
+        self.assertNotIn("refused", self.token())
+        self.assertEqual(self.signin()["refreshToken"], "fake-refresh-SECRET")   # on its new sign-in, not the token
+
+    def test_a_token_is_used_only_for_the_person_who_made_it(self):
+        self.account(days=20)
+
+        def row():
+            return next(l for l in self.run_("ls", CCA_OFFLINE="1").stdout.splitlines() if " acme " in l)
+        token = "until " + time.strftime("%b", time.localtime(self.token()["expires"]))
+        self.assertIn(token, row())
+        r = self.run_("login", "acme", "--email", "new@acme.test", FAKE_LOGIN_CANCEL="1")
+        self.assertIn("Try again with: cca login acme --email new@acme.test", r.stderr)
+        self.assertIn(token, row())   # nobody signed in, so nothing changed
+        self.run_("login", "acme", "--email", "new@acme.test")
+        self.assertIn("new@acme.test", row())
+        self.assertNotIn(token, row())
+        self.edit(lambda d: d["claudeAiOauth"].update(refreshTokenExpiresAt=(time.time() + 86400) * 1000))
+        self.run_("ls")
+        time.sleep(1)
+        self.assertEqual(self.signin()["refreshToken"], "fake-refresh-SECRET")   # not the other person's token
+        self.assertEqual(self.asked(), [])
+        self.run_("login", "acme", "--email", "ops@acme.test")   # the one who made it is back
+        self.assertIn(token, row())
+
+    def test_a_changed_address_is_still_the_same_person(self):
+        self.account(days=20)
+        self.run_("login", "acme", FAKE_LOGIN_UUID="u-1")
+        self.run_("login", "acme", "--email", "renamed@acme.test", FAKE_LOGIN_UUID="u-1")
+        m = load_module()
+        m.CCA_HOME = self.sb.cca_home
+        self.assertIsNotNone(m.token_info(m.Account("acme")))
+        self.assertIsNone(m.someone_else(m.Account("acme")))
+
+    def test_a_login_typed_in_a_session_is_noticed_once(self):
+        self.account(days=20, created=time.time() - 30 * 86400)
+        self.assertNotIn("news", self.keep("--session"))
+
+        def slash_login(days, email="ops@acme.test"):
+            self.edit(lambda d: d["claudeAiOauth"].update(refreshToken=f"r{days}",
+                                                          refreshTokenExpiresAt=(time.time() + days * 86400) * 1000))
+            g = self.sb.acct("acme") / "claude" / ".claude.json"
+            g.write_text(json.dumps({**json.loads(g.read_text()), "oauthAccount": {"emailAddress": email}}))
+        slash_login(28)
+        news = self.keep("--session")["news"]
+        self.assertIn("'acme' is signed in again, until", news)
+        self.assertIn("Its 1-year token is still the one from", news)
+        self.assertIn("cca token acme", news)
+        self.assertNotIn("news", self.keep("--session"))
+        slash_login(29)
+        self.assertIn("Anthropic no longer takes its 1-year token.", self.keep("--session", FAKE_VALID_TOKEN="x")["news"])
+        # as somebody else: the account's token never takes that sign-in's place
+        slash_login(30, "else@other.test")
+        self.assertIn("'acme' is signed in as else@other.test now, but it's ops@acme.test's account",
+                      self.keep("--session")["news"])
+        slash_login(2, "else@other.test")
+        self.run_("ls")
+        time.sleep(1)
+        self.assertEqual(self.signin()["refreshToken"], "r2")
+
+    def test_a_login_typed_on_the_token_is_noticed_the_first_time_too(self):
+        """An account that was moved to its token before cca kept track of sign-ins."""
+        for email, says in (("ops@acme.test", "'acme' is signed in again, until"),
+                            ("else@other.test", "'acme' is signed in as else@other.test now, but it's ops@acme.test's")):
+            with self.subTest(email=email):
+                a = self.account(created=time.time() - 30 * 86400)
+                self.run_("acme")
+                self.assertIsNone(self.signin()["refreshToken"])
+                m = json.loads((a / "account.json").read_text())
+                for k in ("signin_ends", "uuid"):
+                    m.pop(k, None)
+                self.assertIn("since", m["token"])
+                m["token"].pop("of", None)
+                (a / "account.json").write_text(json.dumps(m))
+                self.assertNotIn("news", self.keep("--session"))
+                self.edit(lambda d: d["claudeAiOauth"].update(refreshToken="r", expiresAt=(time.time() + 3600) * 1000,
+                                                              refreshTokenExpiresAt=(time.time() + 28 * 86400) * 1000))
+                g = a / "claude" / ".claude.json"
+                g.write_text(json.dumps({**json.loads(g.read_text()), "oauthAccount": {"emailAddress": email}}))
+                self.assertIn(says, self.keep("--session").get("news", ""))
+                self.assertNotIn("news", self.keep("--session"))
+                self.assertNotIn("since", self.token())
+                self.assertEqual(self.run_("rm", "acme", "--yes").returncode, 0)
+
+    # --- a Claude Code that changes how it keeps a sign-in
+
+    def update_claude(self):
+        """As if Claude Code had updated itself."""
+        self.age = getattr(self, "age", 0) + 60
+        os.utime(self.sb.bin / "claude", (time.time() - self.age,) * 2)
+
+    def test_a_claude_code_that_ignores_a_saved_token_gets_it_the_documented_way(self):
+        self.account(days=0)
+        self.run_("acme")
+        self.assertIsNone(self.sb.records("session")[-1]["env"]["CLAUDE_CODE_OAUTH_TOKEN"])
+        self.update_claude()
+        r = self.run_("acme", FAKE_IGNORES_SAVED_TOKEN="1")
+        self.assertEqual(self.sb.records("session")[-1]["env"]["CLAUDE_CODE_OAUTH_TOKEN"], TOKEN, r.stderr)
+        n = len(self.sb.records("auth-status"))
+        self.run_("acme", FAKE_IGNORES_SAVED_TOKEN="1")
+        self.assertEqual(len(self.sb.records("auth-status")), n)   # asked once per version
+        self.assertEqual(self.sb.records("session")[-1]["env"]["CLAUDE_CODE_OAUTH_TOKEN"], TOKEN)
+        self.update_claude()   # and the next one takes it again
+        self.run_("acme")
+        self.assertIsNone(self.sb.records("session")[-1]["env"]["CLAUDE_CODE_OAUTH_TOKEN"])
+
+    def test_a_token_isnt_blamed_for_how_it_was_saved(self):
+        self.account(days=0)
+        self.run_("ls")
+        for _ in range(50):
+            if self.signin()["accessToken"] == TOKEN:
+                break
+            time.sleep(0.1)
+        out = self.keep("--rescue", FAKE_IGNORES_SAVED_TOKEN="1")
+        self.assertIn("/exit, then claude @acme -c goes on with it", out["note"])
+        self.assertNotIn("again", out)
+        self.assertNotIn("refused", self.token())
+        self.run_("acme", FAKE_IGNORES_SAVED_TOKEN="1")
+        self.assertEqual(self.sb.records("session")[-1]["env"]["CLAUDE_CODE_OAUTH_TOKEN"], TOKEN)
+
+    # --- the browser, which a token has no Claude in Chrome for
+
+    def test_a_token_session_hears_about_playwright_cli_when_its_there(self):
+        self.account(days=0)
+        self.run_("acme")
+        self.assertNotIn("playwright-cli", self.keep("--session")["tell"])
+        self.assertIsNone(self.sb.records("session")[-1]["env"]["PLAYWRIGHT_CLI_SESSION"])
+        tool = self.sb.bin / "playwright-cli"
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o755)
+        self.assertIn("`playwright-cli attach --extension=chrome`", self.keep("--session")["tell"])
+        self.run_("acme", PLAYWRIGHT_CLI_SESSION="claude-1")   # (started from another session)
+        s = self.sb.records("session")[-1]
+        self.assertEqual(s["env"]["PLAYWRIGHT_CLI_SESSION"], f"claude-{s['pid']}")
+        self.assertEqual(s["env"]["PLAYWRIGHT_MCP_IDLE_TIMEOUT"], "1800000")
+        self.run_("acme", PLAYWRIGHT_CLI_SESSION="mine", PLAYWRIGHT_MCP_IDLE_TIMEOUT="0")   # yours win
+        s = self.sb.records("session")[-1]["env"]
+        self.assertEqual((s["PLAYWRIGHT_CLI_SESSION"], s["PLAYWRIGHT_MCP_IDLE_TIMEOUT"]), ("mine", "0"))
+
+    def test_everything_says_it_runs_on_the_token(self):
+        self.account()
+        self.run_("acme")
+        row = next(l for l in self.run_("ls", CCA_OFFLINE="1").stdout.splitlines() if " acme " in l)
+        self.assertIn("on its 1-year token", row)
+        r = self.run_("doctor", CCA_OFFLINE="1")
+        self.assertIn("✓ acme: ops@acme.test, on its 1-year token until", r.stderr)
+        self.assertIn("All good.", r.stderr)
+        m = load_module()
+        m.CCA_HOME = self.sb.cca_home
+        self.assertEqual(m.account_state(m.Account("acme")), ("1-year token · 300 days left", "32"))
+        li, ti = m.login_info(m.Account("acme")), m.token_info(m.Account("acme"))
+        self.assertEqual(m.md_signin(li, ti), "🟢 on its 1-year token")
+
+    # --- its limits: a token can't ask for them, so they come with the answer to one word
+
+    def test_its_limits_come_with_one_word_and_only_when_someone_looks(self):
+        self.account()
+        self.run_("acme")
+        n = len(self.asked())
+        self.run_("usage", "--json")   # a desktop card asks every few minutes
+        self.run_("slash", "complete")   # every session does as it starts
+        time.sleep(1)
+        self.assertEqual(len(self.asked()), n)
+        row = next(l for l in self.run_("usage").stdout.splitlines() if " acme " in l)
+        self.assertIn("5h 94% · week 71% left", row)
+        self.assertEqual(len(self.asked()), n + 1)
+        rec = self.sb.acct("acme") / "cache" / "cca" / "usage.json"
+        d = json.loads(rec.read_text())
+        self.assertEqual((d["seven_day"], d["error"]), ({"used": 29, "resets_at": 4071427200}, None))
+        d.update(checked=time.time() - 300, updated=time.time() - 300)
+        rec.write_text(json.dumps(d))
+        self.run_("usage")
+        self.assertEqual(len(self.asked()), n + 1)   # fresh enough for a quarter of an hour
+        d.update(checked=time.time() - 1200, updated=time.time() - 1200)
+        rec.write_text(json.dumps(d))
+        row = next(l for l in self.run_("usage", FAKE_ANSWER="limit").stdout.splitlines() if " acme " in l)
+        self.assertIn("5h 94% · week 0% left", row)   # at a limit Anthropic names only that one
+        d = json.loads(rec.read_text())
+        d.update(checked=time.time() - 1200, updated=time.time() - 1200)
+        rec.write_text(json.dumps(d))
+        self.run_("usage")
+        self.assertEqual(len(self.asked()), n + 2)   # nothing left until it resets: nothing to ask
+
+    # --- a sign-in that ends while a session works (cca's mod runs these)
+
+    def test_rescue_puts_the_token_in_and_the_session_carries_on(self):
+        self.account(days=20)
+        self.end()
+        d = self.keep("--rescue")
+        self.assertIn("'acme''s sign-in ended, so it runs on its 1-year token now", d["note"])
+        self.assertIn("Carry on where you left off", d["again"])
+        self.assertEqual(self.signin()["accessToken"], TOKEN)
+
+    def test_rescue_of_a_token_its_owner_revoked_asks_for_one_sign_in(self):
+        self.account()
+        self.run_("acme")
+        d = self.keep("--rescue", FAKE_VALID_TOKEN="another")
+        self.assertIn("so it needs one new sign-in: /account-login acme", d["note"])
+        self.assertNotIn("again", d)
+        r = self.run_("acme", FAKE_VALID_TOKEN="another")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Anthropic no longer takes its 1-year token. Renew it with: cca login acme", r.stderr)
+        self.assertEqual(self.keep("--rescue"), {"again": cca.RESCUE_PROMPT})   # it works after all
+
+    def test_rescue_without_a_token_says_how_to_sign_in(self):
+        self.account(days=20, token=None)
+        self.end()
+        d = self.keep("--rescue")
+        self.assertIn("/account-login acme", d["note"])
+        self.assertNotIn("again", d)
+
+    def test_rescue_leaves_a_sign_in_that_renews(self):
+        self.account(days=20)
+        api = FakeAnthropic()
+        self.addCleanup(api.close)
+        api.refresh["fake-refresh-SECRET"] = (200, {"access_token": "new-access", "refresh_token": "new-refresh",
+                                                    "expires_in": 28800})
+        self.assertEqual(self.keep("--rescue", CCA_API_URL=api.url), {"again": cca.RESCUE_PROMPT})
+        self.assertEqual((self.signin()["refreshToken"], self.asked()), ("new-refresh", []))
+        # one Anthropic won't renew is over, whatever its date says
+        d = self.keep("--rescue", CCA_API_URL=api.url)
+        self.assertIn("runs on its 1-year token now", d["note"])
+        self.assertEqual(self.signin()["accessToken"], TOKEN)
+
+    def test_rescue_does_nothing_when_anthropic_cant_be_reached(self):
+        self.account(days=20)
+        before = self.creds()
+        self.assertEqual(self.keep("--rescue", CCA_API_URL="http://127.0.0.1:9"), {})
+        self.assertEqual(self.creds(), before)
+
+    def test_a_dead_sign_in_the_limits_check_finds_is_replaced_too(self):
+        self.account(days=20)
+        self.edit(lambda d: d["claudeAiOauth"].update(expiresAt=0))
+        api = FakeAnthropic()
+        self.addCleanup(api.close)
+        self.run_("usage", "--check", "acme", CCA_API_URL=api.url)
+        self.assertEqual(self.signin()["accessToken"], TOKEN)
+        d = json.loads((self.sb.acct("acme") / "cache" / "cca" / "usage.json").read_text())
+        self.assertEqual((d["five_hour"]["used"], d["error"]), (6, None))
+
+    def test_the_timer_says_what_the_sessions_account_runs_on(self):
+        self.account(days=20)
+        self.account("globex", days=20)
+        self.assertEqual({k: v for k, v in self.keep("--session").items() if k != "note"},
+                         {"account": "acme", "token": False})
+        self.edit(lambda d: d["claudeAiOauth"].update(refreshTokenExpiresAt=(time.time() + 86400) * 1000))
+        self.keep("--session")   # starts the takeover in the background
+        end = time.time() + 20
+        while time.time() < end and "since" not in self.token():
+            time.sleep(0.1)
+        d = self.keep("--session")
+        self.assertTrue(d["token"])
+        self.assertIn("sign-in was about to end, so it runs on its 1-year token now", d["note"])
+        # what Claude is told there: the way back, and no word about any other account
+        self.assertIn("can't use Claude in Chrome, claude.ai connectors, artifacts or Remote Control", d["tell"])
+        self.assertLess(d["tell"].index("claude @<account> -c"), d["tell"].index("/account-login acme"))   # no code first
+        self.assertNotIn("globex", d["tell"])
+        r = self.run_("keep", "--session")   # a session on your default account
+        self.assertEqual(json.loads(r.stdout), {})
+
+
 class FakeAnthropic:
     """Anthropic's usage and sign-in endpoints, on this computer (CCA_API_URL)."""
 
@@ -1482,7 +2034,7 @@ class DaysLeftTests(unittest.TestCase):
 
     def test_table_and_picker_agree(self):
         m = load_module()
-        li = {"signed_in": True, "expires": time.time() + 27.6 * 86400}
+        li = {"signed_in": True, "token": False, "expires": time.time() + 27.6 * 86400}
         self.assertTrue(m.describe_signin(li).endswith("(28d)"), m.describe_signin(li))
         self.assertEqual(m._left(li["expires"]), "28 days left")
         soon = time.time() + 5.5 * 3600
@@ -1873,6 +2425,40 @@ class CarryOnTests(unittest.TestCase):
         sid = self.sessions()[0][2]
         self.assertEqual(self.sessions()[1][:2], ("acme", ["--resume", sid]), out)
 
+    def test_account_login_renews_the_year_too(self):
+        old, a = "sk-ant-oat01-" + "o" * 95, self.sb.acct("acme")
+
+        def renew(steps=(), **env):
+            (a / "token").write_text(old + "\n")
+            (a / "token").chmod(0o600)
+            m = json.loads((a / "account.json").read_text())
+            m["token"] = {"created": time.time() - 30 * 86400, "expires": time.time() + 335 * 86400, "verified": True,
+                          "valid_for": "1 year"}
+            (a / "account.json").write_text(json.dumps(m))
+            self.once.unlink(missing_ok=True)
+            before = len(self.sessions())
+            code, out = self.zsh("claude @acme", steps=list(steps), FAKE_RUN="cca slash account-login", CCA_OFFLINE="0",
+                                 FAKE_VALID_TOKEN=f"{TOKEN},{old}", **env)
+            self.assertIn("Now the year, with the same code", out)
+            (_, _, sid), back = self.sessions()[before:]
+            self.assertEqual(back[:2], ("acme", ["--resume", sid]), out)   # the same conversation, either way
+            return (a / "token").read_text().strip(), out
+        self.assertEqual(renew()[0], TOKEN)
+        for ctrl_c in ("\x03", "\x1b[99;5u"):   # as most terminals send it, and as kitty does
+            with self.subTest(ctrl_c=ctrl_c):
+                token, out = renew([("prompted", ctrl_c)], FAKE_SETUP_MODE="wait")   # (it draws no spaces)
+                self.assertEqual(token, old)
+                self.assertIn("No new token: 'acme' keeps the one it has, until ", out)
+                self.assertNotIn("Paste the token here", out)
+
+    def test_ctrl_c_is_known_in_every_shape_a_terminal_sends_it(self):
+        m = load_module()
+        for keys in (b"\x03", b"\x1b[99;5u", b"\x1b[99;133u", b"\x1b[99;5:1u", b"\x1b[99:67;5u", b"\x1b[1670::99;5u",
+                     b"\x1b[27;5;99~", b"ab\x03"):
+            self.assertTrue(m.CTRL_C_RE.search(keys), keys)
+        for keys in (b"c", b"\x1b[99;1u", b"\x1b[99;6u", b"\x1b[99;5:3u", b"\x1b[118;5u", b"\x1b[200~99;5u\x1b[201~", b""):
+            self.assertFalse(m.CTRL_C_RE.search(keys), keys)   # c, Ctrl-Shift-C (copy), letting go of it, Ctrl-V, a paste
+
     def test_account_add_then_carries_on(self):
         code, out = self.zsh("claude", steps=[("Make a 1-year token now?", "n\n")],
                              FAKE_RUN="cca slash account-add initech it@initech.test")
@@ -2095,6 +2681,124 @@ class SeatTests(unittest.TestCase):
         env = {"CCA_SEATS": "1", "FAKE_AFTER_RUN": "0", **env}
         return self.zsh("claude @acme", FAKE_RUN=run + '; echo "now: $(readlink "$CLAUDE_CONFIG_DIR")"', **env)
 
+    def note(self, seat, **change):
+        """What cca noted beside a seat (and, for a test, changes in it)."""
+        p = seat.with_name(f".{seat.name}.at")
+        d = {**json.loads(p.read_text()), **change}
+        p.write_text(json.dumps(d))
+        return d
+
+    @contextlib.contextmanager
+    def hidden(self):
+        """A claude in another group than cca (as after `sg docker`): Linux doesn't show what it runs with."""
+        p = subprocess.Popen([PY, "-c", "import ctypes, time; c = ctypes.CDLL(None); c.prctl(15, b'claude'); "
+                              "c.prctl(4, 0); print('up', flush=True); time.sleep(60)"], stdout=subprocess.PIPE)
+        try:
+            p.stdout.readline()
+            if os.access(f"/proc/{p.pid}/environ", os.R_OK):
+                self.skipTest("this user may read every process")
+            yield p.pid
+        finally:
+            p.kill()
+            p.wait()
+            p.stdout.close()
+
+    def test_a_session_out_of_sight_keeps_its_seat(self):
+        # cca started in another group once took every session for ended, and they were all signed out in the
+        # middle of their work
+        self.seats.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self.hidden() as pid:
+            seat = self.seats / str(pid)
+            os.symlink(self.acme, seat)
+            os.utime(seat, (time.time() - 9 * 86400,) * 2, follow_symlinks=False)
+            self.zsh("claude @acme", CCA_SEATS="1", CCA_HIDDEN="1")
+            self.assertEqual(os.readlink(seat), str(self.acme))
+            self.assertNotIn("ended", self.note(seat))
+            self.assertIn("'acme' has 1 Claude session(s) running", self.sb.run("rm", "acme", "--yes", CCA_HIDDEN="1").stderr)
+        self.sb.run("ls")
+        self.assertIn("ended", self.note(seat))
+
+    def test_a_session_that_cant_be_looked_into_may_be_on_any_account(self):
+        with self.hidden():   # it has no seat to tell by
+            r = self.sb.run("rm", "acme", "--yes", CCA_HIDDEN="1")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("this terminal can't look into", r.stderr)
+            self.assertTrue((self.acme / ".credentials.json").is_file())
+            self.sb.run("rename", "acme", "apex", CCA_HIDDEN="1")
+            self.sb.run("ls", CCA_HIDDEN="1")
+            self.assertTrue((self.acme / ".credentials.json").is_file())   # reached under the old name as well
+        self.sb.run("ls")
+        self.assertFalse(os.path.lexists(self.acme.parent))
+
+    def test_a_lost_seat_is_put_back_on_the_account_the_session_is_on(self):
+        # Claude Code says "Not logged in" once the link is gone, and saves the conversation in a folder it makes
+        # in the link's place
+        before = {p: (p / ".credentials.json").read_bytes() for p in (self.acme, self.globex)}
+        saved = self.sb.default / "projects" / "-p" / "c.jsonl"
+        saved.parent.mkdir(parents=True)
+        saved.write_text('{"n":1}')   # (cut off without its newline)
+        self.switch('cca switch globex --yes; s=$CLAUDE_CONFIG_DIR; rm "$s"; mkdir -p "$s/projects/-p" "$s/file-history/x"; '
+                    'echo \'{"n":2}\' > "$s/projects/-p/c.jsonl"; echo \'{"m":1}\' > "$s/projects/-p/d.jsonl"; '
+                    'echo new > "$s/file-history/x/f"; echo {} > "$s/.claude.json"; cca keep --seat')
+        self.assertIn(f"now: {self.globex}", self.ran())   # where it had moved, not where it started
+        self.assertEqual(len(self.sb.records("session")), 1)
+        self.assertEqual(saved.read_text(), '{"n":1}\n{"n":2}\n')   # the conversation is whole
+        self.assertEqual((saved.parent / "d.jsonl").read_text(), '{"m":1}\n')
+        self.assertEqual((self.sb.default / "file-history" / "x" / "f").read_text(), "new\n")
+        (stray,) = (self.sb.cca_home / "stray").iterdir()   # the rest is kept
+        self.assertEqual([p.name for p in stray.rglob("*") if p.is_file()], [".claude.json"])
+        for p, was in before.items():
+            self.assertEqual((p / ".credentials.json").read_bytes(), was)
+
+    def test_a_seat_lost_in_the_middle_of_a_turn_carries_on(self):
+        self.switch('rm "$CLAUDE_CONFIG_DIR"; cca keep --rescue')
+        self.assertIn(f"now: {self.acme}", self.ran())
+        self.assertIn('{"again": "This session\'s Claude sign-in ended', self.ran())
+        self.assertEqual(self.sb.records("print"), [])   # nobody had to be asked
+
+    def test_a_lost_seat_cca_knows_nothing_about_says_the_way_out(self):
+        self.switch('rm "$CLAUDE_CONFIG_DIR" "$(dirname "$CLAUDE_CONFIG_DIR")/.$CLAUDE_PID.at"; '
+                    'mkdir "$CLAUDE_CONFIG_DIR"; cca keep --rescue')
+        self.assertIn("/exit, then claude @<account> -c goes on", self.ran())
+
+    def test_many_at_once_put_a_seat_back_once(self):
+        m = load_module()
+        m.CCA_HOME = self.sb.cca_home
+        saved = self.sb.default / "projects" / "-p" / "c.jsonl"
+        saved.parent.mkdir(parents=True)
+        saved.write_text('{"n":1}\n')
+        live = subprocess.Popen([PY, "-c", "import time; time.sleep(60)"])
+        try:
+            seat = self.seats / str(live.pid)
+            (seat / "projects" / "-p").mkdir(parents=True)
+            (seat / "projects" / "-p" / "c.jsonl").write_text('{"n":2}\n')
+            m._note_seat(seat, self.acme)
+            ps = [subprocess.Popen([PY, str(CCA), "keep", "--seat"], env=self.sb.env(), cwd=self.sb.home) for _ in range(8)]
+            self.assertEqual([p.wait(60) for p in ps], [0] * 8)
+            self.assertEqual(os.readlink(seat), str(self.acme))
+            self.assertEqual(saved.read_text(), '{"n":1}\n{"n":2}\n')
+            self.assertEqual(len(list((self.sb.cca_home / "stray").iterdir())), 1)
+        finally:
+            live.kill()
+            live.wait()
+
+    def test_a_session_that_ended_without_its_seat_loses_nothing(self):
+        self.zsh("claude @acme", CCA_SEATS="1", FAKE_AFTER_RUN="0",
+                 FAKE_RUN='s=$CLAUDE_CONFIG_DIR; rm "$s"; mkdir -p "$s/projects/-p"; echo \'{"n":2}\' > "$s/projects/-p/c.jsonl"')
+        self.sb.run("ls")
+        self.assertEqual((self.sb.default / "projects" / "-p" / "c.jsonl").read_text(), '{"n":2}\n')
+        self.assertEqual([p.name for p in self.seats.iterdir() if p.name[:1].isdigit() or p.name.endswith(".at")], [])
+
+    def test_a_container_leaves_the_seats_outside_it_alone(self):
+        self.seats.mkdir(mode=0o700)
+        seat = self.seats / "99999998"   # no process here has that number
+        seat.symlink_to(self.acme)
+        self.sb.run("ls")
+        was = self.note(seat, pids="pid:[1]", ended=time.time() - 9 * 86400)
+        self.sb.run("ls")
+        self.assertTrue(seat.is_symlink())
+        self.assertEqual(self.note(seat), was)
+
     def test_a_session_starts_in_its_own_seat(self):
         self.zsh("claude @acme", CCA_SEATS="1")
         (s,) = self.sb.records("session")
@@ -2161,34 +2865,71 @@ class SeatTests(unittest.TestCase):
                       self.ran())
         self.assertIn('choose "Copy to … and continue" (Enter alone exits)', out)
 
-    def test_a_session_on_its_1_year_token_reopens_instead(self):
+    def with_a_token(self):
+        """initech: its sign-in has ended, and it has a 1-year token that works."""
         self.sb.add("initech", "it@initech.test")
         meta = self.sb.acct("initech") / "account.json"
         c = self.sb.acct("initech") / "claude" / ".credentials.json"
         d = json.loads(c.read_text())
-        d["claudeAiOauth"]["refreshTokenExpiresAt"] = (time.time() - 86400) * 1000   # its sign-in ended
+        d["claudeAiOauth"]["refreshTokenExpiresAt"] = (time.time() - 86400) * 1000
         c.write_text(json.dumps(d))
         (self.sb.acct("initech") / "token").write_text(TOKEN)
         m = json.loads(meta.read_text())
-        m["token"] = {"created": time.time(), "expires": time.time() + 300 * 86400}
+        m["token"] = {"created": time.time(), "expires": time.time() + 300 * 86400, "verified": True}
         meta.write_text(json.dumps(m))
         self.trust("initech", self.work)
+        return c
+
+    def test_an_account_whose_sign_in_ended_goes_on_in_place_with_its_token(self):
+        c = self.with_a_token()
+        self.switch("cca switch initech --yes")
+        self.assertEqual(len(self.sb.records("session")), 1, self.ran())
+        self.assertIn(f"now: {c.parent}", self.ran())
+        self.assertEqual(json.loads(c.read_text())["claudeAiOauth"]["accessToken"], TOKEN)
+
+    def test_a_session_that_started_on_a_token_hears_how_to_have_chrome(self):
+        # Claude Code decides about Chrome when a session starts, so switching in place doesn't bring it
+        stays_off = "Claude in Chrome and claude.ai connectors stay off in this session"
+        self.switch("cca switch globex --yes")
+        self.assertNotIn(stays_off, self.ran())
+        self.assertIsNone(self.sb.records("session")[-1]["env"]["CCA_ON_TOKEN"])
+        self.once.unlink()
+        self.with_a_token()
+        self.zsh("claude @initech", FAKE_RUN="cca switch globex --yes", CCA_SEATS="1", FAKE_AFTER_RUN="0")
+        self.assertIn("This session runs on 'globex' now", self.ran())
+        self.assertIn(stays_off, self.ran())
+        self.assertIn("/exit, then claude @globex -c", self.ran())
+        self.assertEqual(self.sb.records("session")[-1]["env"]["CCA_ON_TOKEN"], "1")
+
+    def test_a_token_that_goes_through_the_environment_reopens_the_session(self):
+        self.with_a_token().unlink()   # no sign-in saved at all
         self.switch("cca switch initech --yes")
         self.assertIn("would run on its 1-year token", self.ran())
         self.assertEqual([s["env"]["CCA_ACCOUNT"] for s in self.sb.records("session")], ["acme", "initech"])
 
-    def test_old_seats_go_new_ones_stay(self):
+    def test_an_ended_sessions_seat_goes_a_day_later_unless_something_uses_it(self):
+        # an agent a session left in the background goes on through its seat, and isn't always called claude
         self.seats.mkdir(mode=0o700)
-        old, new = self.seats / "999999", self.seats / "999998"
-        for s in (old, new):
-            s.symlink_to(self.acme)
-            (self.seats / f".{s.name}.seen").write_text("x")
-        os.utime(old, (time.time() - 120,) * 2, follow_symlinks=False)
-        self.zsh("claude @acme", CCA_SEATS="1")
-        self.assertFalse(old.is_symlink())
-        self.assertFalse((self.seats / ".999999.seen").exists())
-        self.assertTrue(new.is_symlink())   # made a moment ago: its session may still be starting
-        self.assertTrue((self.seats / ".999998.seen").exists())
+        old, used = self.seats / "99999998", self.seats / "99999999"   # (more than Linux ever gives out)
+        agent = subprocess.Popen([PY, "-c", "print('up', flush=True); import time; time.sleep(60)"],
+                                 stdout=subprocess.PIPE, env={**os.environ, "CLAUDE_CONFIG_DIR": str(used)})
+        try:
+            agent.stdout.readline()
+            for s in (old, used):
+                s.symlink_to(self.acme)
+                (self.seats / f".{s.name}.seen").write_text("x")
+            self.sb.run("ls")
+            for s in (old, used):
+                self.assertTrue(s.is_symlink())
+                self.note(s, ended=time.time() - 2 * 86400)
+            self.sb.run("ls")
+            self.assertEqual([p.name for p in self.seats.iterdir() if old.name in p.name and ".seen" not in p.name], [])
+            self.assertTrue(used.is_symlink())
+            self.assertGreater(self.note(used)["ended"], time.time() - 60)   # it's asked again in a day
+        finally:
+            agent.kill()
+            agent.wait()
+            agent.stdout.close()
 
     def test_seats_off_starts_in_the_folder_and_reopens_to_switch(self):
         code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes", CCA_SEATS="0")
@@ -2223,6 +2964,10 @@ class SeatTests(unittest.TestCase):
         cca._point(seat, self.acme)              # and back: globex's figures stay globex's
         draw(y)
         self.assertEqual(saved(self.acme), x)
+        seat.unlink()                            # lost, with Claude Code's own folder in its place
+        seat.mkdir()
+        self.assertIn("◆ ?", draw(y))
+        self.assertFalse((self.seats / "cache").exists())
 
 
 if __name__ == "__main__":

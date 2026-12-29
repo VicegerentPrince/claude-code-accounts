@@ -103,14 +103,15 @@ SESSION_VARS = (
     "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SSE_PORT",
     "CLAUDE_CODE_SCRATCHPAD_DIR",
 )
-CCA_VARS = ("CCA_ACCOUNT", "CCA_ACCOUNT_DIR", "CCA_USE", "CCA_SHELL")
+CCA_VARS = ("CCA_ACCOUNT", "CCA_ACCOUNT_DIR", "CCA_USE", "CCA_SHELL", "CCA_ON_TOKEN")
 # Set by cca so an account session writes its memory without asking (see
 # shared_memory_base); never carried into another account or the default one.
 MEMORY_VARS = ("CLAUDE_CODE_REMOTE_MEMORY_DIR",)
 
 COMMANDS = {"run", "add", "login", "token", "ls", "list", "status", "map", "unmap", "which",
             "use", "pick", "global", "rename", "switch", "usage", "browser", "doctor", "rm", "remove", "reset-settings",
-            "setup-shell", "shell-init", "slash", "carry-on", "help", "version"}
+            "setup-shell", "shell-init", "slash", "carry-on", "keep", "help", "version"}
+HIDDEN = ("slash", "carry-on", "shell-init", "keep")   # cca's own, never suggested
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 ACCOUNT_REF_RE = re.compile(r"^@([a-z0-9][a-z0-9._-]{0,31})?$")   # `claude @acme`, `claude @`
 TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{40,1024}")
@@ -134,8 +135,15 @@ except ValueError:
     CARRY_WAIT = 60
 DAY = 86400
 LOGIN_MARGIN = 10 * 60        # treat a sign-in this close to its end as ended
-WARN_LOGIN = 7 * DAY          # warn this long before a sign-in ends
+WARN_LOGIN = 7 * DAY          # warn this long before a sign-in ends, when no 1-year token follows it
 WARN_TOKEN = 30 * DAY         # warn this long before a 1-year token ends
+# Anthropic can end a sign-in any time in the last 3 days before its date, and Claude Code says "Your login
+# expires in N days" all that time. So the 1-year token takes over a little before (see take_over).
+LOGIN_EARLY = 3 * DAY
+TAKEOVER = LOGIN_EARLY + 6 * 3600
+TOKEN_FRESH = 7 * DAY         # a sign-in makes a new 1-year token as well, unless the one there is this new
+# What needs a sign-in and is off on a 1-year token (code.claude.com: chrome, mcp, artifacts, remote-control)
+TOKEN_LACKS = "Claude in Chrome, claude.ai connectors, artifacts and Remote Control"
 
 
 # ----------------------------------------------------------------- output
@@ -390,6 +398,27 @@ def locked(path):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+@contextmanager
+def locked_within(path, wait):
+    """locked(), for the parts only Linux runs, that gives up after `wait` seconds: yields whether it's held.
+    The folder has to be there: an account deleted meanwhile must not come back."""
+    with open(path, "a+") as f:
+        end = time.time() + wait
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= end:
+                    yield False
+                    return
+                time.sleep(0.1)
+        try:
+            yield True
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 # -------------------------------------------------------- accounts, config
 
 class Account:
@@ -421,6 +450,16 @@ class Account:
 
     def save_meta(self, meta):
         write_json(self.meta_file, meta)
+
+    def update_meta(self, change):
+        """Let `change` edit a fresh read of account.json, one process at a time: a takeover in the
+        background may be writing it too. Nothing happens once the account is gone."""
+        if self.is_default or not self.meta_file.is_file():
+            return
+        with locked(self.dir / ".meta.lock"):
+            meta = self.meta()
+            change(meta)
+            self.save_meta(meta)
 
 
 def ensure_home():
@@ -670,17 +709,36 @@ def read_creds(acct):
     return {}
 
 
+def stored_signin(acct):
+    """The account's saved claudeAiOauth entry, secrets and all, or {}."""
+    o = read_creds(acct).get("claudeAiOauth")
+    return o if isinstance(o, dict) else {}
+
+
+def signin_info(acct):
+    """What's saved as the account's sign-in. Never returns secrets.
+    "token": it's the 1-year token, in the sign-in's place (take_over puts it there); "refused": and
+    Anthropic has stopped taking it. "ended": Anthropic ended the sign-in (Claude Code then empties it)."""
+    info = {"signed_in": False, "expires": None, "plan": None, "token": False, "refused": False, "ended": False}
+    o = stored_signin(acct)
+    if not o:
+        return info
+    info["plan"] = o.get("subscriptionType")
+    if not (o.get("refreshToken") or o.get("accessToken")):
+        info["ended"] = True
+        return info
+    info["signed_in"], info["token"] = True, not o.get("refreshToken")
+    v = o.get("expiresAt" if info["token"] else "refreshTokenExpiresAt")
+    if isinstance(v, (int, float)) and v > 0:
+        info["expires"] = v / 1000.0
+    if info["token"]:
+        info["refused"] = bool((token_info(acct) or {}).get("refused"))
+    return info
+
+
 def login_info(acct):
-    """What's saved about the account's sign-in. Never returns secrets."""
-    info = {"signed_in": False, "expires": None, "email": None, "org": None, "plan": None}
-    creds = read_creds(acct)
-    o = creds.get("claudeAiOauth") if isinstance(creds, dict) else None
-    if isinstance(o, dict) and (o.get("refreshToken") or o.get("accessToken")):
-        info["signed_in"] = True
-        v = o.get("refreshTokenExpiresAt" if o.get("refreshToken") else "expiresAt")
-        if isinstance(v, (int, float)) and v > 0:
-            info["expires"] = v / 1000.0
-        info["plan"] = o.get("subscriptionType")
+    """signin_info, and whose sign-in it is (email, org)."""
+    info = {**signin_info(acct), "email": None, "org": None}
     g = try_json(acct.global_json, {})
     oa = g.get("oauthAccount") if isinstance(g, dict) else None
     if isinstance(oa, dict):
@@ -691,13 +749,49 @@ def login_info(acct):
     return info
 
 
+def signed_in_as(acct):
+    """(account id, email) of whoever signed in there, as Claude Code notes it; None for what isn't known."""
+    g = try_json(acct.global_json, {})
+    oa = g.get("oauthAccount") if isinstance(g, dict) else None
+    oa = oa if isinstance(oa, dict) else {}
+    return oa.get("accountUuid"), oa.get("emailAddress")
+
+
+def someone_else(acct):
+    """Who is signed in there, when it isn't the person the account belongs to (a /login as the wrong one)."""
+    (uuid, email), meta = signed_in_as(acct), acct.meta()
+    if uuid and meta.get("uuid"):   # an address can change, the id can't
+        return (email or "someone else") if uuid != meta["uuid"] else None
+    return email if email and meta.get("email") and email.lower() != meta["email"].lower() else None
+
+
+def set_person(meta, uuid, email):
+    """Note in account.json whose account it is. A 1-year token that's there stays the person's who made it, so
+    it's never used for another (token_info)."""
+    was_uuid, was_email = meta.get("uuid"), (meta.get("email") or "").lower()
+    same = uuid == was_uuid if uuid and was_uuid else (email or "").lower() in ("", was_email)
+    meta["email"] = email or meta.get("email")
+    if uuid:
+        meta["uuid"] = uuid
+    elif not same:
+        meta.pop("uuid", None)
+    t = meta.get("token")
+    if isinstance(t, dict) and (not t.get("of") or t["of"] in (was_uuid, was_email)):
+        t["of"] = (meta.get("uuid") or (meta["email"] or "").lower()) if same else was_uuid or was_email
+
+
 def token_info(acct):
     if acct.is_default or not acct.token_file.is_file():
         return None
-    t = acct.meta().get("token")
+    meta = acct.meta()
+    t = meta.get("token")
     t = t if isinstance(t, dict) else {}
+    if t.get("of") and t["of"] not in (meta.get("uuid"), (meta.get("email") or "").lower()):
+        return None   # made by the person who had this account before
     return {"created": t.get("created"), "expires": t.get("expires"),
-            "verified": t.get("verified"), "valid_for": t.get("valid_for")}
+            "verified": t.get("verified"), "valid_for": t.get("valid_for"),
+            "checked": t.get("checked"), "refused": t.get("refused"),
+            "retry": t.get("retry"), "since": t.get("since")}
 
 
 def read_token(acct):
@@ -705,33 +799,55 @@ def read_token(acct):
 
 
 def login_usable(li):
-    return li["signed_in"] and (li["expires"] is None or li["expires"] > time.time() + LOGIN_MARGIN)
+    return li["signed_in"] and not li.get("refused") and (
+        li["expires"] is None or li["expires"] > time.time() + LOGIN_MARGIN)
 
 
-def token_usable(ti):
+def token_live(ti):
+    """There's a 1-year token and its year isn't over (Anthropic may still refuse it: token_usable)."""
     return ti is not None and (not ti["expires"] or ti["expires"] > time.time() + 60)
 
 
+def token_usable(ti):
+    return token_live(ti) and not ti.get("refused")
+
+
+def standing(li, ti):
+    """What the account runs on: "login" (a normal sign-in), "token" (its 1-year token, saved as its sign-in or
+    for want of one), or None when it needs a sign-in."""
+    if login_usable(li):
+        return "token" if li["token"] else "login"
+    return "token" if token_usable(ti) else None
+
+
 def choose_auth(acct, force=None):
-    """'login' (the normal sign-in) while it lasts, else the 1-year token."""
+    """'login' (what's saved as the sign-in: a normal one while it lasts, or the 1-year token in its
+    place), else 'token' (the 1-year token, handed to the session in its environment)."""
     li, ti = login_info(acct), token_info(acct)
     if force == "token":
         if not ti:
             die(f"'{acct.name}' has no 1-year token. Make one with: cca token {acct.name}")
-        if not token_usable(ti):
+        if not token_live(ti):
             die(f"'{acct.name}''s 1-year token ended {short_date(ti['expires'])}. Make a new one: cca token {acct.name}")
         return "token", li, ti
     if force == "login" or login_usable(li):
+        if li["token"] and force != "login" and token_usable(ti) and not takes_saved_token(acct):
+            return "token", li, ti
         return "login", li, ti
     if token_usable(ti):
         return "token", li, ti
     tail = "  (Or use your default account here: command claude)"
-    if li["signed_in"]:
-        why = (f"'{acct.name}''s sign-in ended {short_date(li['expires'])}"
-               + (f" and its 1-year token ended {short_date(ti['expires'])}" if ti else ""))
-        raise NeedsSignIn(f"{why}. Renew it with: cca login {acct.name}{tail}", why)
-    why = f"'{acct.name}' isn't signed in"
-    raise NeedsSignIn(f"{why}. Sign in with: cca login {acct.name}{tail}", why)
+    over = ("Anthropic no longer takes its 1-year token" if token_live(ti) else
+            f"its 1-year token ended {short_date(ti['expires'])}") if ti else ""
+    if li["token"]:
+        why = f"'{acct.name}' needs a new sign-in: {over or 'its 1-year token has ended'}"
+    elif li["signed_in"] or li["ended"]:
+        when = f" {short_date(li['expires'])}" if li["expires"] else ""
+        why = f"'{acct.name}''s sign-in ended{when}" + (f" and {over}" if over else "")
+    else:
+        why = f"'{acct.name}' isn't signed in"
+        raise NeedsSignIn(f"{why}. Sign in with: cca login {acct.name}{tail}", why)
+    raise NeedsSignIn(f"{why}. Renew it with: cca login {acct.name}{tail}", why)
 
 
 # -------------------------------------------------------------- plan usage
@@ -746,6 +862,11 @@ def choose_auth(acct, force=None):
 #     and cca's wrapper keeps them in cache/cca/limits.json. It rewrites the file
 #     only when they change, because Claude Code redraws the status line with the
 #     last figures it has, hours after the reply they came with.
+# An account on its 1-year token can't make that request (Anthropic answers 429
+# whatever the account did). Claude Code's own /usage gets a token's limits from
+# the answer to a one-word message, so cca has Claude Code ask for one word
+# (ask_claude, about 500 Haiku tokens): only when someone looks at the figures,
+# and when they're more than 15 minutes old.
 # The live check runs in a process of its own (`cca usage --check`), so quitting
 # the picker, Ctrl-C or starting Claude never cuts it off. CCA_OFFLINE=1 turns
 # it off. Your default account has no wrapper; your own status line may save its
@@ -753,6 +874,7 @@ def choose_auth(acct, force=None):
 # has nothing newer.
 WINDOWS = (("five_hour", "5h", "5-hour"), ("seven_day", "week", "weekly"))
 CHECK_EVERY = 60     # seconds: a check this recent is used as it is
+TOKEN_CHECK_EVERY = 15 * 60   # the same for an account on its 1-year token, whose check is a (tiny) message
 CHECK_WAIT = 6       # seconds `cca ls`, `cca usage` and /accounts wait for fresh figures
 _API = os.environ.get("CCA_API_URL")   # tests point this at a server of their own
 USAGE_URL = (_API or "https://api.anthropic.com") + "/api/oauth/usage"
@@ -875,9 +997,10 @@ def plan_usage(acct, now=None):
 # ---- the live check
 
 class CheckFailed(Exception):
-    def __init__(self, why, retry):
+    def __init__(self, why, retry, dead=None):
         super().__init__(why)
         self.retry = retry   # seconds before trying again
+        self.dead = dead     # the refresh token Anthropic refused: that sign-in is over
 
 
 def _iso_ts(s):
@@ -1096,7 +1219,7 @@ def _renew_signin(acct, not_this=None):
         status, d, hdrs = _http_json(TOKEN_URL, {"Content-Type": "application/json"}, body)
         if status != 200 or not d or not isinstance(d.get("access_token"), str):
             if status in (400, 401):
-                raise CheckFailed(f"its sign-in no longer works (cca login {acct.name})", 3600)
+                raise CheckFailed(f"its sign-in no longer works (cca login {acct.name})", 3600, dead=spent)
             raise _refused(status, hdrs, "renewing")
         new = {"accessToken": d["access_token"], "refreshToken": d.get("refresh_token") or spent,
                "expiresAt": int(time.time() * 1000) + int(d.get("expires_in") or 3600) * 1000}
@@ -1117,20 +1240,27 @@ def fetch_usage(acct):
     expired sign-in first, on Linux, where cca knows Claude Code's lock; on
     macOS and Windows it uses the sign-in while it's fresh (about 8 hours after
     the account was last used) and leaves renewing to Claude Code."""
+    if on_token(acct):
+        return token_usage(acct)
     o, in_file = _signin(acct)
     if not o or not (o.get("accessToken") or o.get("refreshToken")):
-        raise CheckFailed("not signed in", 3600)
+        raise CheckFailed("its sign-in ended" if o else "not signed in", 3600)
     can_renew = in_file and HAS_PROC and bool(o.get("refreshToken"))
     token, renewed = _token_ok(o), False
-    if not token:
-        if not can_renew:
-            raise CheckFailed("its sign-in needs renewing, which Claude Code does when the account is next used",
-                              600)
-        token, renewed = _renew_signin(acct), True
-    status, d, hdrs = _ask_usage(token)
-    if status == 401 and can_renew and not renewed:   # revoked early: renew, as Claude Code does
-        token = _renew_signin(acct, not_this=token)
+    try:
+        if not token:
+            if not can_renew:
+                raise CheckFailed("its sign-in needs renewing, which Claude Code does when the account is next used",
+                                  600)
+            token, renewed = _renew_signin(acct), True
         status, d, hdrs = _ask_usage(token)
+        if status == 401 and can_renew and not renewed:   # revoked early: renew, as Claude Code does
+            token = _renew_signin(acct, not_this=token)
+            status, d, hdrs = _ask_usage(token)
+    except CheckFailed as e:
+        if e.dead and take_over(acct, dead=e.dead):   # found out here, before a session does
+            return token_usage(acct)
+        raise
     if status != 200 or d is None:
         raise _refused(status, hdrs, "its limits")
     out = {}
@@ -1140,6 +1270,31 @@ def fetch_usage(acct):
         out[key] = ({"used": max(0, min(100, int(round(u)))), "resets_at": _iso_ts(w.get("resets_at")) or 0}
                     if isinstance(u, (int, float)) else None)
     return out
+
+
+def token_usage(acct):
+    """The limits of an account on its 1-year token, in usage.json's shape."""
+    verdict, limits, said = check_token(acct)
+    if limits:
+        # at a limit, Anthropic names only that one: keep what was seen of the other
+        before = live_usage(acct)
+        return {key: w or before.get(key) for key, w in limits.items()}
+    if verdict:
+        raise CheckFailed("Claude Code didn't say its limits", 3600)
+    if verdict is False:
+        raise CheckFailed(f"Anthropic no longer takes its 1-year token (cca login {acct.name})", 3600)
+    raise CheckFailed(said or "couldn't reach Anthropic", 300)
+
+
+def token_check_due(acct, now):
+    """Is a look at the limits of an account on its 1-year token worth a message? Not while they're
+    fresh, and not for a limit that's used up, before it resets."""
+    u = plan_usage(acct, now)
+    if not u or not u["updated"]:
+        return True
+    if now - u["updated"] < TOKEN_CHECK_EVERY:
+        return False
+    return not any(u[key] and u[key]["left"] == 0 and u[key]["resets"] for key, _short, _long in WINDOWS)
 
 
 def _check_one(acct):
@@ -1177,9 +1332,7 @@ def check_usage(names):
     one thread per account. Ctrl-C and a closing terminal don't reach it, so a
     renewal always gets saved."""
     import threading
-    for sig in ("SIGINT", "SIGHUP"):
-        if hasattr(signal, sig):
-            signal.signal(getattr(signal, sig), signal.SIG_IGN)
+    _carry_on_alone()
     threads = [threading.Thread(target=_check_one, args=(Account(canon(n)),))
                for n in names if Account(canon(n)).exists()]
     for t in threads:
@@ -1189,28 +1342,47 @@ def check_usage(names):
     return 0
 
 
-def start_usage_check(names=None):
+def _in_background(*args):
+    """Run cca with `args` in a process of its own, which outlives this one. False if it couldn't start."""
+    extra = ({"creationflags": 0x00000008 | 0x00000200 | 0x08000000} if IS_WIN   # detached, own group, no window
+             else {"start_new_session": True})
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), *args], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=str(HOME), close_fds=True, **extra)
+    except OSError:
+        return False
+    return True
+
+
+def _carry_on_alone():
+    """In such a process: Ctrl-C and a closing terminal don't reach it."""
+    for sig in ("SIGINT", "SIGHUP"):
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), signal.SIG_IGN)
+
+
+def start_usage_check(names=None, looking=True):
     """Start the live check for the accounts not checked in the last minute, in
-    a process of its own. Returns (when it started, the names it checks)."""
+    a process of its own. Returns (when it started, the names it checks).
+    `looking`: someone asked to see the figures; without it (a desktop widget,
+    the typeahead of a session that starts) accounts on their 1-year token are
+    left out, since checking those costs a message."""
     now = time.time()
     if os.environ.get("CCA_OFFLINE") == "1":
         return now, []
     due = []
     for n in ([DEFAULT] + account_names()) if names is None else names:
-        rec = live_usage(Account(n))
+        a = Account(n)
+        rec = live_usage(a)
         checked, retry = rec.get("checked"), rec.get("retry")
-        if not (isinstance(retry, (int, float)) and now < retry) and not (
+        if (isinstance(retry, (int, float)) and now < retry) or (
                 isinstance(checked, (int, float)) and 0 <= now - checked < CHECK_EVERY):
-            due.append(n)
-    if due:
-        argv = [sys.executable, os.path.abspath(__file__), "usage", "--check", *due]
-        extra = ({"creationflags": 0x00000008 | 0x00000200 | 0x08000000} if IS_WIN   # detached, own group, no window
-                 else {"start_new_session": True})
-        try:
-            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             cwd=str(HOME), close_fds=True, **extra)
-        except OSError:
-            return now, []
+            continue
+        if on_token(a) and not (looking and token_check_due(a, now)):
+            continue
+        due.append(n)
+    if due and not _in_background("usage", "--check", *due):
+        return now, []
     return now, due
 
 
@@ -1224,14 +1396,461 @@ def checked_since(names, since):
     return out
 
 
-def fresh_usage(names=None, wait=CHECK_WAIT):
+def fresh_usage(names=None, wait=CHECK_WAIT, looking=True):
     """Check the accounts live and wait up to `wait` seconds for the answers.
     One that doesn't answer in time keeps the figures cca already has."""
-    since, due = start_usage_check(names)
+    since, due = start_usage_check(names, looking)
     end = time.time() + wait
     while due and time.time() < end:
         time.sleep(0.05)
         due = checked_since(due, since)
+
+
+# ------------------------------------------- the 1-year token takes over
+#
+# Anthropic ends a sign-in about a month after it was made (renewing it in
+# between doesn't move the date), and it may do so any time in the last 3 days,
+# which is when Claude Code says "Your login expires in N days". After that only
+# the account's owner can sign it in again: claude.ai mails them a code. So a
+# little before those 3 days cca puts the account's 1-year token where its
+# sign-in is saved (claudeAiOauth in .credentials.json), in the shape Claude Code
+# saves one in, with no refresh token. Claude Code (2.1.358) then runs on it for
+# the rest of the year: same plan, models and limits, and no warning. Open
+# sessions read that file again before their next message, so they go on without
+# a restart. What a token can't do is off until a new sign-in (TOKEN_LACKS).
+#   - A token goes in only once Anthropic has accepted it in that same shape
+#     (check_token), or when the sign-in is over already and it worked before.
+#   - `launch` does it for the account it starts, and a background `cca keep`
+#     for the others: any cca command starts one when an account is due, and so
+#     does the mod's timer in every open session.
+#   - A sign-in that ends while a session works: the mod hears the failed turn
+#     and runs `cca keep --rescue`, and the session carries on.
+#   - Linux only, where cca knows Claude Code's locks on that file. On macOS and
+#     Windows the token reaches a session through CLAUDE_CODE_OAUTH_TOKEN, once
+#     the sign-in has ended (choose_auth). So it does for an account with no
+#     sign-in saved at all: nothing there says whose it is or on which plan.
+# `cca login <name>` puts a normal sign-in back for its month.
+SIGNIN_KEEPS = ("subscriptionType", "subscriptionTypeSource", "rateLimitTier", "accountUuid", "organizationUuid")
+RETRY_TAKEOVER = 15 * 60
+RESCUE_PROMPT = ("This session's Claude sign-in ended in the middle of that, and cca has put it right. "
+                 "Carry on where you left off.")
+
+
+def token_signin(token, ends, was):
+    """The 1-year token in the shape Claude Code saves a sign-in in. `was`: the sign-in it follows, which says
+    whose account it is and on which plan."""
+    return {"accessToken": token, "refreshToken": None,
+            "expiresAt": int((ends or time.time() + 365 * DAY) * 1000), "scopes": ["user:inference"],
+            **{k: was[k] for k in SIGNIN_KEEPS if was.get(k)}}
+
+
+NOT_USED = "Claude Code didn't use the saved token"
+
+
+def ask_claude(signin, timeout=75, by_env=False):
+    """Have Claude Code answer one word with `signin` as its saved sign-in, in a throwaway config folder, so it
+    can't fall back on another. Returns whether Anthropic took it (True, at a limit included; False: refused;
+    None: no telling, as when offline), the plan limits its answer came with (usage.json's shape, or None),
+    and what Claude Code said. `by_env`: the token goes in the environment instead, the documented way."""
+    token = signin["accessToken"]
+    tmp = Path(tempfile.mkdtemp(prefix="cca-check-"))
+    try:
+        (tmp / "config").mkdir()
+        (tmp / "work").mkdir()
+        env = scrubbed(os.environ, AUTH_VARS + SESSION_VARS + CCA_VARS + MEMORY_VARS
+                       + ("BROWSER", "CLAUDE_CODE_PLUGIN_DIRS"))
+        env.update(CLAUDE_CONFIG_DIR=str(tmp / "config"), DISABLE_AUTOUPDATER="1",
+                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_MAX_RETRIES="2")
+        if HAS_PROC:
+            write_json(tmp / "config" / ".claude.json", {"hasCompletedOnboarding": True})
+        if HAS_PROC and not by_env:
+            write_json(tmp / "config" / ".credentials.json", {"claudeAiOauth": signin})
+        else:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+        r = subprocess.run([claude_bin(), "-p", "quota", "--model", "haiku",
+                            "--system-prompt", "Reply with the single word: ok",
+                            "--output-format", "stream-json", "--verbose", "--setting-sources", "project",
+                            "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
+                            "--tools", ""],
+                           cwd=tmp / "work", env=env, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, None, f"no answer within {timeout} s"
+    except (OSError, CcaError) as e:
+        return None, None, str(e)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    verdict, limits, said = _one_word(r.stdout)
+    said = said or (r.stderr or r.stdout).strip()[-600:]
+    return verdict, limits, said.replace(token, "<token>")
+
+
+def _one_word(out):
+    """ask_claude's answer from what Claude Code printed, one JSON object a line."""
+    verdict, limits, said = None, None, ""
+    for line in out.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if d.get("type") == "rate_limit_event":
+            info = d.get("rate_limit_info")
+            seen = info.get("unifiedWindows") if isinstance(info, dict) else None
+            if isinstance(seen, dict):
+                limits = {}
+                for key, _short, _long in WINDOWS:
+                    w = seen.get(key)
+                    u = w.get("utilization") if isinstance(w, dict) else None
+                    limits[key] = ({"used": max(0, min(100, int(round(u * 100)))), "resets_at": w.get("resetsAt") or 0}
+                                   if isinstance(u, (int, float)) else None)
+        elif d.get("type") == "result":
+            said, status = str(d.get("result") or ""), d.get("api_error_status")
+            if d.get("is_error") is False or (status == 429 and d.get("api_error") == "usage_limit_reached"):
+                verdict = True
+            elif status == 401:
+                verdict = False
+            elif d.get("api_error") == "no_credential":
+                said = NOT_USED
+    return verdict, limits if limits and any(limits.values()) else None, said
+
+
+def try_token(signin, timeout=75):
+    """ask_claude about a 1-year token, and not taking a first no for an answer: a hiccup at Anthropic, or a
+    Claude Code that stopped taking the token the way cca saves it, must not cost anyone a sign-in."""
+    verdict, limits, said = ask_claude(signin, timeout)
+    if verdict is False:
+        time.sleep(2)
+        verdict, limits, said = ask_claude(signin, timeout)
+    if HAS_PROC and (verdict is False or said == NOT_USED):
+        other = ask_claude(signin, timeout, by_env=True)
+        if other[0] and (said == NOT_USED or not ask_claude(signin, timeout)[0]):
+            note_saved_token(False)
+        if other[0] is not None:
+            return other
+    return verdict, limits, said
+
+
+def _claude_version():
+    """Which Claude Code is installed: its file, and when that was written."""
+    try:
+        p = os.path.realpath(claude_bin())
+        return f"{p} {int(os.stat(p).st_mtime)}"
+    except (OSError, CcaError):
+        return ""
+
+
+def saved_token_works():
+    """Does the installed Claude Code take a 1-year token saved as the sign-in? None: not asked yet."""
+    seen = try_json(CCA_HOME / "cache" / "claude.json", {})
+    works = seen.get("saved_token") if isinstance(seen, dict) and seen.get("claude") == _claude_version() else None
+    return works if isinstance(works, bool) else None
+
+
+def note_saved_token(works):
+    write_json(CCA_HOME / "cache" / "claude.json", {"claude": _claude_version(), "saved_token": works})
+
+
+def takes_saved_token(acct):
+    """The same, asked once per version with an account that's on its token (`claude auth status` sends nothing).
+    How Claude Code keeps a sign-in isn't documented, so an update may change it. Sessions then get the token in
+    their environment, which is documented: all goes on, but /account-switch reopens them."""
+    works = saved_token_works()
+    if works is None:
+        st = auth_status(acct)
+        if not isinstance((st or {}).get("loggedIn"), bool):
+            return True   # it couldn't say
+        works = st["loggedIn"]
+        note_saved_token(works)
+    return works
+
+
+def note_token(acct, token, **fields):
+    """Note something about the account's 1-year token in account.json (None takes a field out), unless a new
+    token has replaced it meanwhile."""
+    def change(meta):
+        t = meta.get("token")
+        if isinstance(t, dict) and read_token(acct) == token:
+            meta["token"] = {k: v for k, v in {**t, **fields}.items() if k not in fields or v is not None}
+    acct.update_meta(change)
+
+
+def check_token(acct, timeout=75):
+    """ask_claude about the account's 1-year token, and note the answer in account.json."""
+    if os.environ.get("CCA_OFFLINE") == "1":
+        return None, None, "CCA_OFFLINE=1 keeps cca from asking Anthropic"
+    try:
+        token = read_token(acct)
+    except (OSError, ValueError) as e:
+        return None, None, str(e)
+    verdict, limits, said = try_token(
+        token_signin(token, (token_info(acct) or {}).get("expires"), stored_signin(acct)), timeout)
+    now = time.time()
+    if verdict:
+        note_token(acct, token, checked=now, verified=True, refused=None)
+    elif verdict is False:
+        note_token(acct, token, checked=now, refused=now)
+    return verdict, limits, said
+
+
+def on_token(acct):
+    """Is the account on its 1-year token, even one Anthropic has stopped taking?"""
+    li = signin_info(acct)
+    return li["token"] or standing(li, token_info(acct)) == "token"
+
+
+def _tokens_turn(o, token, now, dead=None):
+    """Is it the 1-year token's turn, going by what's saved as the sign-in (claudeAiOauth)? `dead`: a refresh
+    token Anthropic has just refused."""
+    if not o:
+        return False
+    if not o.get("refreshToken"):   # Anthropic ended the sign-in, or an older 1-year token is in its place
+        return o.get("accessToken") != token
+    ends = o.get("refreshTokenExpiresAt")
+    return o["refreshToken"] == dead or (isinstance(ends, (int, float)) and 0 < ends / 1000 < now + TAKEOVER)
+
+
+def takeover_due(acct, dead=None):
+    """Should the account's 1-year token take its sign-in's place now?"""
+    ti = None if acct.is_default or not HAS_PROC else token_info(acct)
+    if not token_usable(ti) or someone_else(acct):
+        return False
+    now = time.time()
+    try:
+        if not _tokens_turn(stored_signin(acct), read_token(acct), now, dead):
+            return False
+    except (OSError, ValueError):
+        return False
+    if isinstance(ti["retry"], (int, float)) and now < ti["retry"]:   # it couldn't be checked a moment ago
+        return bool(ti["verified"]) and (bool(dead) or not login_usable(signin_info(acct)))
+    return True
+
+
+def take_over(acct, timeout=75, wait=90, dead=None):
+    """Put the account's 1-year token in its sign-in's place if it's time. True once it's there."""
+    if not takeover_due(acct, dead):
+        return False
+    try:
+        with locked_within(acct.dir / ".takeover.lock", wait) as mine:
+            if not mine:
+                return False
+            if not takeover_due(acct, dead):   # another cca did it, or someone signed in meanwhile
+                return signin_info(acct)["token"]
+            token, ti = read_token(acct), token_info(acct)
+            over = bool(dead) or not login_usable(signin_info(acct))
+            just = isinstance(ti["checked"], (int, float)) and 0 <= time.time() - ti["checked"] < 3600
+            if not (ti["verified"] and (over or just)):
+                verdict, _limits, _said = check_token(acct, timeout)
+                if verdict is None:
+                    note_token(acct, token, retry=time.time() + RETRY_TAKEOVER)
+                if not verdict:
+                    return False
+            done = _put_token(acct, token, ti["expires"], dead)
+            note_token(acct, token, **({"since": time.time(), "retry": None} if done else
+                                       {"retry": time.time() + 60}))
+            return done
+    except OSError:
+        return False
+
+
+@contextmanager
+def signin_held(acct, wait=15):
+    """Hold the locks Claude Code takes to renew the account's sign-in and to write the file it's in. Yields
+    whether they're held."""
+    held = []
+    try:
+        for lock in (SigninLock(acct.claude), _DirLock(acct.claude / ".storage-write.lock")):
+            if not lock.acquire(wait):
+                break
+            held.append(lock)
+        yield len(held) == 2
+    finally:
+        for lock in reversed(held):
+            lock.release()
+
+
+def _put_token(acct, token, ends, dead):
+    """Save the 1-year token as the account's sign-in, on a fresh read of the file, so nothing else in it is
+    lost and nobody's new sign-in is overwritten."""
+    path = acct.claude / ".credentials.json"
+    with signin_held(acct) as held:
+        data = try_json(path, None) if held else None
+        o = data.get("claudeAiOauth") if isinstance(data, dict) else None
+        if not isinstance(o, dict) or not _tokens_turn(o, token, time.time(), dead):
+            return False
+        data["claudeAiOauth"] = token_signin(token, ends, o)
+        _replace_file(path, json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+        return True
+
+
+def start_keeper():
+    """Have the 1-year tokens whose turn it is take over, in a process of its own. Cheap when there's nothing
+    to do: it reads two small files per account."""
+    if os.environ.get("CCA_OFFLINE") == "1" or not HAS_PROC:
+        return []
+    due = [n for n in account_names() if takeover_due(Account(n))]
+    return due if due and _in_background("keep", *due) else []
+
+
+def settle(acct, timeout=10):
+    """Just before a session starts on the account: its 1-year token takes over if it's time, and a token
+    Anthropic refused is asked about again before anyone is asked for a sign-in."""
+    ti = token_info(acct)
+    if (token_live(ti) and ti["refused"] and not login_usable(signin_info(acct))
+            and time.time() - (ti["checked"] or 0) > 600):
+        check_token(acct, timeout)
+    return take_over(acct, timeout, wait=timeout)
+
+
+def on_token_note(acct, what):
+    ti = token_info(acct) or {}
+    ends = f" (until {short_date(ti['expires'])})" if ti.get("expires") else ""
+    return (f"'{acct.name}''s sign-in {what}, so it runs on its 1-year token now{ends}. Nothing to do. "
+            f"{TOKEN_LACKS} are off until someone signs in again: /account-login {acct.name}")
+
+
+def on_token_for_claude(acct):
+    """What Claude is told in a session on a 1-year token. Asked for the browser there, it would otherwise send
+    the person to /chrome, which can't help. No other account is named: this one's owner may read along."""
+    browser = ("For work in the user's own Chrome, on sites they're signed in to, use `playwright-cli` instead (see "
+               "its skill): `playwright-cli attach --extension=chrome`, the user clicks Allow in Chrome, and "
+               "`playwright-cli detach` when you're done. If it says the Playwright Extension is missing, give the "
+               "user the link it prints. It joins their Default profile; for another, add "
+               "--profile-dir-name=\"Profile 1\" (its folder's name, at chrome://version). Don't run "
+               "`playwright-cli list --all`: it shows all their profiles. " if shutil.which(BROWSER_CLI) else "")
+    return (f"This session's Claude account runs on a 1-year token, which can't use {TOKEN_LACKS.replace(' and ', ' or ')}. "
+            f"`claude --chrome` and `/chrome` don't change that. {browser}If the user asks for something that needs one "
+            "of these" + (" all the same" if browser else "") + ", say so in a sentence and give both ways, in this order: "
+            "`/exit`, then `claude @<account> -c`, continues this conversation on an account with a normal sign-in "
+            f"(`cca ls` shows which); or `/account-login {acct.name}` signs this account in again (claude.ai mails a "
+            "code to its owner) and carries the conversation on.")
+
+
+def rescue(sess):
+    """A turn of this session failed because Anthropic didn't take its sign-in. When the sign-in really is over,
+    the 1-year token takes its place. Returns {"note": what to tell the person, "again": the message that
+    carries the session on}, each only when there is one."""
+    acct = Account(sess.account) if sess.account else None
+    if sess.lost:
+        return {"note": "Claude Code can't reach this session's sign-in any more, and cca doesn't know which account it "
+                        "was on. Nothing is lost: /exit, then claude @<account> -c goes on. (/login doesn't help here.)"}
+    if not acct or acct.is_default or not acct.exists():
+        return {}
+    if sess.seat and int(sess.seat.name) in MENDED:
+        return {"again": RESCUE_PROMPT}   # only the way to the sign-in was gone, and it's back
+    how = f"/account-login {acct.name}"
+    o, ti, dead = stored_signin(acct), token_info(acct), None
+    if not HAS_PROC:
+        return ({"note": f"'{acct.name}''s sign-in ended. Its 1-year token is there: /exit, then "
+                         f"claude @{acct.name} -c goes on with it."} if token_usable(ti) else {})
+    if o.get("refreshToken"):
+        # Claude Code empties a sign-in it knows is over. This one is still there: renew it, and only when
+        # Anthropic won't is it over.
+        try:
+            _renew_signin(acct, not_this=o.get("accessToken"))
+            return {"again": RESCUE_PROMPT}
+        except CheckFailed as e:
+            if not e.dead:
+                return {}
+            dead = e.dead
+    if not token_live(ti):
+        return {"note": f"'{acct.name}' needs a new sign-in. This renews it in its own browser, and the "
+                        f"conversation carries on: {how}"}
+    try:
+        there = not o.get("refreshToken") and o.get("accessToken") == read_token(acct)
+    except (OSError, ValueError):
+        return {}
+    if there or ti["refused"]:
+        verdict, _limits, _said = check_token(acct)
+        if verdict and there and saved_token_works() is False:
+            return {"note": f"This Claude Code doesn't take '{acct.name}''s 1-year token the way it's saved, but the token "
+                            f"works. Nothing is lost: /exit, then claude @{acct.name} -c goes on with it."}
+        if verdict and there:
+            return {"again": RESCUE_PROMPT}   # it works: that was a passing error
+    if not there and take_over(acct, dead=dead):
+        return {"note": on_token_note(acct, "ended"), "again": RESCUE_PROMPT}
+    if (token_info(acct) or {}).get("refused"):
+        return {"note": f"Anthropic no longer takes '{acct.name}''s 1-year token (its owner may have revoked it), "
+                        f"so it needs one new sign-in: {how}"}
+    return {}
+
+
+def signin_news(acct):
+    """Someone signed in without cca (/login in a session, say): note it, and return what they should know about
+    it, once. That one can't come with a new 1-year token, so it says how to make one."""
+    o, known = stored_signin(acct), acct.meta().get("signin_ends")
+    ends = o.get("refreshTokenExpiresAt")
+    if not o.get("refreshToken") or not isinstance(ends, (int, float)):
+        return None
+    if isinstance(known, (int, float)) and ends < known + 3600 * 1000:
+        return None   # the one cca knows (a renewal keeps its end), or one before it
+    other, (uuid, email), first = someone_else(acct), signed_in_as(acct), []
+
+    def noted(meta):
+        if meta.get("signin_ends") == known:   # no other session has said it
+            t = meta["token"] if isinstance(meta.get("token"), dict) else {}
+            # (with nothing known yet, it's new only if the account was on its token: "since", from take_over)
+            was_on_token = bool(t.pop("since", None))
+            first.append(known is not None or was_on_token)
+            meta["signin_ends"] = ends
+            if not other:
+                set_person(meta, uuid, email)
+    acct.update_meta(noted)
+    if not any(first):
+        return None
+    until_ = short_date(ends / 1000)
+    if other:
+        return (f"'{acct.name}' is signed in as {other} now, but it's {acct.meta().get('email')}'s account. To put that "
+                f"right: /account-login {acct.name}. (If it's {other}'s from now on: "
+                f"cca login {acct.name} --email {other}, in a terminal.)")
+    ti = token_info(acct)
+    if token_usable(ti):
+        check_token(acct, timeout=20)
+        ti = token_info(acct)
+    if token_usable(ti) and time.time() - (ti["created"] or 0) < TOKEN_FRESH:
+        return None
+    year = (f"Its 1-year token is still the one from {short_date(ti['created'])}." if token_usable(ti) and ti["created"] else
+            "Its 1-year token is still the old one." if token_usable(ti) else
+            "Anthropic no longer takes its 1-year token." if token_live(ti) else "It has no 1-year token.")
+    return (f"'{acct.name}' is signed in again, until {until_}. {year} For a new year as well, best while its browser "
+            f"is still signed in: cca token {acct.name}, in a terminal. (Next time, /account-login {acct.name} does "
+            "both with one code.)")
+
+
+def cmd_keep(args):
+    """cca's own. `keep NAME…`: the takeovers that are due, in the background (start_keeper). `--session`, from
+    the mod's timer: start those if need be, and say what this session's account runs on. `--rescue`, from the
+    mod when a turn failed on its sign-in. `--seat`, from the mod when the session's seat is gone: main has put
+    it back by now."""
+    pos, opt = take_flags(args, {"--session": False, "--rescue": False, "--seat": False})
+    if opt.get("--seat"):
+        return 0
+    if opt.get("--rescue"):
+        print(json.dumps(rescue(Session())))
+        return 0
+    if opt.get("--session"):
+        start_keeper()
+        name = Session().account
+        acct = Account(name) if name else None
+        out = {}
+        if acct and not acct.is_default and acct.exists():
+            out = {"account": acct.name, "token": on_token(acct), "note": on_token_note(acct, "was about to end")}
+            if out["token"]:
+                out["tell"] = on_token_for_claude(acct)
+            elif news := signin_news(acct):
+                out["news"] = news
+        print(json.dumps(out))
+        return 0
+    _carry_on_alone()
+    for n in pos:
+        acct = Account(canon(n))
+        try:
+            if acct.exists():
+                take_over(acct)
+        except Exception:  # noqa: BLE001 - one account's trouble must not keep the others waiting
+            pass
+    return 0
 
 
 def usage_color(left):
@@ -1318,10 +1937,16 @@ def scrubbed(env, names):
     return env
 
 
+# Microsoft's browser tool for agents (npm: @playwright/cli). Through its extension it works in the person's own
+# Chrome, on sites they're signed in to, and it needs no claude.ai sign-in, which Claude in Chrome does.
+BROWSER_CLI = "playwright-cli"
+
+
 def with_session_extras(env):
     """What every session cca starts gets: the terminal shell waiting for it
-    (so /account-switch can reopen the conversation there) and cca's /account
-    commands (the mod in ~/.claude-accounts/mod)."""
+    (so /account-switch can reopen the conversation there), cca's /account
+    commands (the mod in ~/.claude-accounts/mod), and a browser connection of
+    its own when playwright-cli is installed."""
     shell = os.environ.get("CCA_SHELL") or ""
     if shell.isdigit():
         env["CCA_SHELL"] = shell
@@ -1330,6 +1955,12 @@ def with_session_extras(env):
         dirs = [d for d in (env.get("CLAUDE_CODE_PLUGIN_DIRS") or "").split(os.pathsep) if d]
         if mod not in dirs:
             env["CLAUDE_CODE_PLUGIN_DIRS"] = os.pathsep.join(dirs + [mod])
+    if shutil.which(BROWSER_CLI):
+        # Each session joins the browser under a name of its own (two in one folder would share their tabs), and
+        # lets go of it after half an hour without a command: the tool itself never does.
+        if re.fullmatch(r"(claude-\d+)?", env.get("PLAYWRIGHT_CLI_SESSION") or ""):
+            env["PLAYWRIGHT_CLI_SESSION"] = f"claude-{os.getpid()}"
+        env.setdefault("PLAYWRIGHT_MCP_IDLE_TIMEOUT", str(30 * 60 * 1000))
     return env
 
 
@@ -1491,7 +2122,8 @@ STATUSLINE_SH = r"""#!/usr/bin/env bash
 # stay with the account before, until a reply on the new one brings its own.
 cfg=${CLAUDE_CONFIG_DIR-} acct_dir=${CCA_ACCOUNT_DIR-} name=${CCA_ACCOUNT-} seat=
 case $cfg in */seats/[0-9]*)
-  if t=$(readlink -f -- "$cfg"); then seat=$cfg acct_dir=${t%/*} name=${acct_dir##*/}; fi ;;
+  if [ -L "$cfg" ] && t=$(readlink -f -- "$cfg"); then seat=$cfg acct_dir=${t%/*} name=${acct_dir##*/}
+  else cfg= acct_dir= name='?'; fi ;;   # the seat is lost: cca puts it back before the next message
 esac
 if [ -z "$acct_dir" ] && [ -n "$cfg" ]; then acct_dir=$(dirname -- "$cfg"); fi
 name=${name:-${acct_dir##*/}}
@@ -1799,7 +2431,8 @@ SLASH_COMMANDS = (
     ("account-global", "🌐 The account for every project without a mapping of its own (cca global)",
      "[account | --off]"),
     ("account-use", "🖥️ This terminal's account for the sessions after this one (cca use)", "[account | --off]"),
-    ("account-login", "🔑 Renew an account's sign-in in its own browser, then carry on (cca login)", "[account]"),
+    ("account-login", "🔑 Renew an account's sign-in and 1-year token with one code, then carry on (cca login)",
+     "[account]"),
     ("account-rename", "✏️ Rename an account (cca rename)", "<account> <new name>"),
     ("account-add", "➕ Add a Claude account, then carry on with this conversation (cca add)", "<name> [email]"),
 )
@@ -1810,7 +2443,8 @@ MOD_TS = r"""// Written by cca (Claude accounts), which rewrites it when cca cha
 // The /accounts and /account-* commands, answered on this computer with no model
 // turn, so they work even when an account is at its limit. cca does the work:
 // this file passes the words on, shows a choice when cca asks for one, and
-// prints what cca says.
+// prints what cca says. It also has cca keep the accounts signed in while a
+// session is open (see keep and rescue below).
 import type { Register } from 'claude-code'
 
 const CCA = __CCA__
@@ -1863,8 +2497,94 @@ function refresh($: any): Promise<void> {
   return fetching
 }
 
+// Signed in, with nobody asked for a code: cca moves an account to its 1-year
+// token a little before its sign-in ends. While a session is open, a timer has
+// it look (every account, not just this one), and says so here once when this
+// session's account has moved.
+const LOOK_EVERY = 5 * 60000
+let interactive = false
+let account = ''
+let onToken: boolean | undefined
+let tell = ''
+let looked: Promise<boolean> | undefined
+type Look = { account?: string; token?: boolean; note?: string; tell?: string; news?: string }
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function keep($: any): Promise<boolean> {
+  try {
+    const r = await $.process.run([CCA, 'keep', '--session'], { env: await $.process.hookEnv(), timeoutMs: 90000 })
+    const d = JSON.parse(r.stdout.trim()) as Look
+    if (d.account === account && onToken === false && d.token && d.note) $.ui.log(d.note)
+    if (d.news) $.ui.log(d.news)
+    account = d.account ?? ''
+    onToken = d.token
+    tell = d.tell ?? ''
+    return Boolean(d.news)
+  } catch {
+    return false // at the next look
+  }
+}
+
+// /login is Claude Code's own: it renews the sign-in for a month and knows nothing
+// of the 1-year token. cca looks for the new sign-in, and says how to renew both.
+let watching = false
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function watch($: any): Promise<void> {
+  if (watching) return
+  watching = true
+  try {
+    for (let i = 0; i < 30 && !(await keep($)); i++) await $.clock.sleep(20000)
+  } finally {
+    watching = false
+  }
+}
+
+// On Linux the session reaches its account through a link, its seat. Claude Code
+// says "Not logged in" to everything once that link is gone, so one look before a
+// message goes out: if it's lost, cca puts it back first and nobody notices.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function seated($: any): Promise<void> {
+  try {
+    const dir: string | undefined = await $.env.get('CLAUDE_CONFIG_DIR')
+    if (!dir || !/\/seats\/\d+$/.test(dir)) return
+    const at = await $.fs.stat(dir).catch(() => undefined)
+    if (!at?.isLink) await $.process.run([CCA, 'keep', '--seat'], { env: await $.process.hookEnv(), timeoutMs: 15000 })
+  } catch {
+    // Claude Code says so itself, and rescue() follows
+  }
+}
+
+// A sign-in that ended all the same, in the middle of a turn: cca puts the token
+// in and the session carries on, once in ten minutes at most, and not when
+// another turn has started meanwhile.
+let turns = 0
+let rescued = 0
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function rescue($: any): Promise<void> {
+  const at = turns
+  try {
+    const r = await $.process.run([CCA, 'keep', '--rescue'], { env: await $.process.hookEnv(), timeoutMs: 180000 })
+    const d = JSON.parse(r.stdout.trim()) as { note?: string; again?: string }
+    if (d.note) $.ui.log(d.note)
+    if (!d.again) return
+    if (d.note) onToken = true
+    if (turns !== at || Date.now() - rescued < 600000) return
+    rescued = Date.now()
+    await $.prompt.submit({ text: d.again })
+  } catch {
+    // Claude Code has said what's wrong with the sign-in
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    interactive = e.isInteractive
+    if (interactive) {
+      looked = keep($)
+      $.clock.every(LOOK_EVERY, () => void keep($))
+    }
     const have = new Map<string, string>()
     try {
       for (const c of await $.command.list()) have.set(c.name, c.description)
@@ -1882,6 +2602,40 @@ export const register: Register = on => {
     }
     void refresh($)
     return next(e)
+  })
+
+  // Claude hears that the browser and the connectors are off on a token, and how
+  // to get them back. Claude Code sends this with a conversation's first message
+  // and keeps it as it was sent, so a later change costs no prompt cache.
+  on('prompt.compose', async ($, e, next) => {
+    const res = await next(e)
+    if (looked) await Promise.race([looked, $.clock.sleep(2000)])
+    return tell ? { sections: [...res.sections, { id: 'cca:token', text: tell, scope: 'session' }] } : res
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    await seated($)
+    return next(e)
+  })
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) turns++
+    await seated($)
+    return next(e)
+  })
+
+  on('command.run', { command: 'login' }, ($, e, next) => {
+    if (interactive && account) {
+      $.ui.log(`One code can renew both, this sign-in and the 1-year token: /account-login ${account} does that.`)
+      void watch($)
+    }
+    return next(e)
+  })
+
+  on('classic.StopFailure', async ($, e, next) => {
+    const res = await next(e)
+    if (interactive && e.error === 'authentication_failed') void rescue($)
+    return res
   })
 
   on('prompt.autocomplete', async ($, e, next) => {
@@ -2385,13 +3139,18 @@ def _mac_sessions(raw):
     return counts
 
 
+class Counts(dict):
+    """Running sessions per config folder, and how many more there are whose folder can't be read from here."""
+    unseen = 0
+
+
 def count_sessions(raw=False):
     """Running `claude` processes per config folder. A session started before
     its account was renamed counts for the new name, unless `raw`."""
     if IS_MAC:
-        return _mac_sessions(raw)
+        return Counts(_mac_sessions(raw))
     if not HAS_PROC:
-        counts = {}
+        counts = Counts()
         for cfg, n in _noted_sessions().items():
             if not raw:
                 acct_dir = Path(cfg).parent
@@ -2399,8 +3158,11 @@ def count_sessions(raw=False):
                     cfg = str(acct_dir.parent / _link_target(acct_dir) / "claude")
             counts[cfg] = counts.get(cfg, 0) + n
         return counts
-    counts = {}
+    counts = Counts()
     for _pid, cfg in _claude_procs():
+        if cfg is None:
+            counts.unseen += 1
+            continue
         if seat_of(cfg):   # a session in a seat counts for the account it's on now
             try:
                 cfg = os.readlink(cfg)
@@ -2415,7 +3177,8 @@ def count_sessions(raw=False):
 
 
 def _claude_procs():
-    """(pid, CLAUDE_CONFIG_DIR as set) of every running claude (Linux)."""
+    """(pid, CLAUDE_CONFIG_DIR as set) of every running claude (Linux). One in another group than this process
+    (`sg docker`, say) hides it: then it's the session's seat, or None when it has none."""
     for p in _proc_pids():
         try:
             with open(f"/proc/{p}/comm", "rb") as f:
@@ -2423,6 +3186,11 @@ def _claude_procs():
                     continue
             with open(f"/proc/{p}/environ", "rb") as f:
                 env = f.read().split(b"\0")
+        except PermissionError:
+            if _is_mine(p) and os.environ.get("CCA_HIDDEN") != "0":   # (0: cca's tests, for which yours aren't theirs)
+                seat = seats_dir() / p
+                yield int(p), str(seat) if seat.is_symlink() else None
+            continue
         except OSError:
             continue
         cfg = str(DEFAULT_DIR)
@@ -2431,6 +3199,16 @@ def _claude_procs():
                 cfg = kv[18:].decode(errors="replace")
                 break
         yield int(p), cfg
+
+
+def _is_mine(pid):
+    """Is it a process of this user? (Not by who owns its folder in /proc: Linux says root for some.)"""
+    try:
+        with open(f"/proc/{pid}/status", "rb") as f:
+            m = re.search(rb"^Uid:\s+(\d+)", f.read(), re.M)
+    except OSError:
+        return False
+    return bool(m) and int(m.group(1)) == os.getuid()
 
 
 def _holds_files_in(pid, folder):
@@ -2896,9 +3674,15 @@ def _write_all(fd, data):
         view = view[n:]
 
 
+# Ctrl-C as the terminal sends it: the plain byte or, once a program has asked for more exact keys (Claude Code does),
+# kitty's code or xterm's. 99 is c, also as the key's place on another keyboard layout; 5 is Ctrl (+64, +128: with a lock on).
+CTRL_C_RE = re.compile(rb"\x03|\x1b\[(?:99(?::\d*)*|\d+:\d*:99);(?:5|69|133|197)(?::1)?u|\x1b\[27;5;99~")
+
+
 def run_tui_capture(argv, env):
     """Run a terminal UI in a pty you can see and use, and keep a copy of
-    its screen. Returns (exit code, Screen)."""
+    its screen. Ctrl-C ends it (Claude Code alone wants two within a second).
+    Returns (exit code, Screen, whether it was ended that way)."""
     import pty
     import tty
 
@@ -2939,7 +3723,7 @@ def run_tui_capture(argv, env):
     old_attr = termios.tcgetattr(in_fd)
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     watch = [master, in_fd]
-    status, drain_until = None, None
+    status, drain_until, stopped = None, None, False
     try:
         tty.setraw(in_fd)
         while True:
@@ -2962,7 +3746,10 @@ def run_tui_capture(argv, env):
                     data = os.read(in_fd, 4096)
                 except OSError:
                     data = b""
-                if data:
+                if CTRL_C_RE.search(data) and status is None:
+                    os.kill(pid, signal.SIGKILL if stopped else signal.SIGTERM)   # (on SIGTERM it tidies the terminal up)
+                    stopped = True
+                elif data:
                     _write_all(master, data)
                 else:
                     watch = [master]
@@ -2981,7 +3768,7 @@ def run_tui_capture(argv, env):
         os.close(master)
     except OSError:
         pass
-    return os.waitstatus_to_exitcode(status), screen
+    return os.waitstatus_to_exitcode(status), screen, stopped
 
 
 # ----------------------------------------------------- sign-in and token
@@ -3034,22 +3821,58 @@ def forget_login(acct):
         write_json(acct.global_json, g)
 
 
+def _signed_in_between(before, after):
+    """Did someone sign in between these two reads of claudeAiOauth? A renewal changes the tokens too, but
+    never the date the sign-in ends."""
+    if not after.get("refreshToken"):
+        return False
+    a, b = before.get("refreshTokenExpiresAt"), after.get("refreshTokenExpiresAt")
+    if before.get("refreshToken") and a and b:
+        return a != b
+    return before.get("refreshToken") != after["refreshToken"]
+
+
+def put_back(acct, signin, who):
+    """Undo a sign-in on this computer: what was saved before it comes back, so signing in as the wrong
+    person never costs the account the sign-in it had."""
+    path = acct.claude / ".credentials.json"
+    if not (signin.get("refreshToken") or signin.get("accessToken")) or not path.exists():
+        forget_login(acct)
+        return False
+    with signin_held(acct):   # (held or not: the wrong person's sign-in must not stay)
+        data = try_json(path, None)
+        data = data if isinstance(data, dict) else {}
+        data["claudeAiOauth"] = signin
+        _replace_file(path, json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+    g = try_json(acct.global_json, {})
+    if isinstance(g, dict) and isinstance(who, dict):
+        g["oauthAccount"] = who
+        write_json(acct.global_json, g)
+    return True
+
+
 def login_flow(acct, email=None, sso=False):
     email = email or acct.meta().get("email")
     say("")
     say(bold(f"Sign in to '{acct.name}'") + (f" as {email}" if email else ""))
-    say(f"A browser window opens with {acct.name}'s own profile. If claude.ai asks for a")
-    say("code, it's sent to that account's email. This profile remembers the sign-in,")
-    say("so renewing later is usually one click, with no new code.")
+    say(f"A browser window opens with {acct.name}'s own profile. claude.ai usually asks for the")
+    say("whole sign-in again, even if that profile is still signed in, and mails a code to")
+    say("the account's owner.")
     say("")
+    before, g = stored_signin(acct), try_json(acct.global_json, {})
+    who = g.get("oauthAccount") if isinstance(g, dict) else None
     args = [claude_bin(), "auth", "login", "--sso" if sso else "--claudeai"]
     if email:
         args += ["--email", email]
     subprocess.call(args, env=account_env(acct))
     _KEYCHAIN.clear()
     st = auth_status(acct)
-    if not st or not st.get("loggedIn"):
-        say(red("Sign-in didn't finish.") + f" Try again with: cca login {acct.name}")
+    if not st or not st.get("loggedIn") or not _signed_in_between(before, stored_signin(acct)):
+        still = {"token": f" '{acct.name}' goes on with its 1-year token.",
+                 "login": f" '{acct.name}' keeps the sign-in it had."}.get(
+                     standing(signin_info(acct), token_info(acct)), "")
+        other = f" --email {email}" if email and email != acct.meta().get("email") else ""
+        say(red("Sign-in didn't finish.") + f"{still} Try again with: cca login {acct.name}{other}")
         return False
     signed = st.get("email")
     problems = identity_problems(acct, signed, email)
@@ -3057,14 +3880,20 @@ def login_flow(acct, email=None, sso=False):
         for p in problems:
             warn(p)
         if not confirm(f"Keep this sign-in for '{acct.name}'?", default=False):
-            forget_login(acct)
-            say(f"Removed that sign-in from '{acct.name}'. Run `cca login {acct.name}` and sign in as "
-                f"{email or 'the right account'}.")
+            back = put_back(acct, before, who)
+            say(f"Removed that sign-in from '{acct.name}'" + (", which has the one before it again" if back else "")
+                + f". Run `cca login {acct.name}` and sign in as {email or 'the right account'}.")
             return False
-    meta = acct.meta()
-    meta.update(email=signed or meta.get("email"), org=st.get("orgName"),
-                plan=st.get("subscriptionType"), signed_in_at=time.time())
-    acct.save_meta(meta)
+
+    uuid, new = signed_in_as(acct)[0], stored_signin(acct)
+
+    def signed_in(meta):
+        set_person(meta, uuid, signed or email)
+        meta.update(org=st.get("orgName"), plan=st.get("subscriptionType"), signed_in_at=time.time(),
+                    signin_ends=new.get("refreshTokenExpiresAt"))
+        if isinstance(meta.get("token"), dict):
+            meta["token"].pop("since", None)   # it runs on a normal sign-in again
+    acct.update_meta(signed_in)
     ends = parse_iso(st.get("loginExpiresAt"))
     org = f" ({st['orgName']})" if st.get("orgName") else ""
     say(green("✓ ") + f"'{acct.name}' is signed in as {signed}{org}."
@@ -3072,37 +3901,21 @@ def login_flow(acct, email=None, sso=False):
     return True
 
 
-def verify_token(token):
-    """One tiny request with the token, in a throwaway config folder so Claude
-    can't fall back to a saved sign-in. Returns (ok, output)."""
-    tmp = Path(tempfile.mkdtemp(prefix="cca-check-"))
-    try:
-        (tmp / "config").mkdir()
-        (tmp / "work").mkdir()
-        env = scrubbed(os.environ, AUTH_VARS + SESSION_VARS + CCA_VARS + ("BROWSER",))
-        env.update(CLAUDE_CONFIG_DIR=str(tmp / "config"), CLAUDE_CODE_OAUTH_TOKEN=token)
-        cmd = [claude_bin(), "-p", "Reply with the single word: ok", "--model", "haiku",
-               "--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence",
-               "--disable-slash-commands", "--tools", ""]
-        r = subprocess.run(cmd, cwd=tmp / "work", env=env, capture_output=True, text=True,
-                           timeout=180, stdin=subprocess.DEVNULL)
-        out = (r.stdout + r.stderr).strip().replace(token, "<token>")
-        return r.returncode == 0 and bool(r.stdout.strip()), out[-600:]
-    except subprocess.TimeoutExpired:
-        return False, "no answer within 3 minutes"
-    except OSError as e:
-        return False, str(e)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+def verify_token(token, was=None):
+    """One tiny request with a new token. Returns (Anthropic takes it, what Claude Code said)."""
+    verdict, _limits, said = try_token(token_signin(token, None, was or {}), timeout=180)
+    return verdict is True, said
 
 
 def save_token(acct, token, seconds, verified, valid_for):
-    write_atomic(acct.token_file, (token + "\n").encode(), 0o600)
     now = time.time()
-    meta = acct.meta()
-    meta["token"] = {"created": now, "expires": now + seconds, "verified": bool(verified),
-                     "valid_for": valid_for or "1 year"}
-    acct.save_meta(meta)
+
+    def save(meta):
+        write_atomic(acct.token_file, (token + "\n").encode(), 0o600)
+        meta["token"] = {"created": now, "expires": now + seconds, "verified": bool(verified),
+                         "valid_for": valid_for or "1 year", **({"checked": now} if verified else {}),
+                         "of": meta.get("uuid") or (meta.get("email") or "").lower()}
+    acct.update_meta(save)
     return now + seconds
 
 
@@ -3118,13 +3931,21 @@ def _creds_fingerprint(acct):
         return None
 
 
+def _no_new_token(acct):
+    ti = token_info(acct)
+    say((f"No new token: '{acct.name}' keeps the one it has" + (f", until {short_date(ti['expires'])}" if ti["expires"]
+                                                               else "") if token_usable(ti) else "No token saved")
+        + f". Make one any time with: cca token {acct.name}")
+    return False
+
+
 def token_flow(acct, paste=False, intro=True):
     if intro:
         say("")
         say(bold(f"1-year token for '{acct.name}'"))
-        say("A sign-in lasts about a month. This token lasts a year, so the account keeps")
-        say("working when the sign-in runs out, with no code from the account's owner.")
-        say("One more click in the same browser, no new code.")
+        say("A sign-in lasts about a month. This token lasts a year, and cca moves the account")
+        say("to it before the sign-in runs out, with no code from the account's owner.")
+        say("If claude.ai asks for a sign-in first, that one code is the last for a year.")
         say("")
     token, valid_for, screen = None, None, None
     if not (_tty(0) and _tty(1)):
@@ -3139,7 +3960,7 @@ def token_flow(acct, paste=False, intro=True):
         paste = True
     if not paste:
         before = _creds_fingerprint(acct)
-        _code, screen = run_tui_capture([claude_bin(), "setup-token"], account_env(acct))
+        _code, screen, stopped = run_tui_capture([claude_bin(), "setup-token"], account_env(acct))
         say("")
         token, valid_for = extract_token(screen)
         if _creds_fingerprint(acct) != before:
@@ -3148,8 +3969,10 @@ def token_flow(acct, paste=False, intro=True):
             text = screen.text().lower()
             if "does not permit" in text or "not permitted" in text:
                 say(red(f"{acct.name}'s organisation doesn't allow 1-year tokens.")
-                    + f" Its sign-in will need renewing each month: cca login {acct.name}")
+                    + f" Its sign-in will need renewing each month, with a code: cca login {acct.name}")
                 return False
+            if stopped:
+                return _no_new_token(acct)
             say("cca couldn't read the token off the screen.")
     if not token:
         try:
@@ -3158,13 +3981,12 @@ def token_flow(acct, paste=False, intro=True):
             typed = ""
         token = "".join(typed.split())
         if not token:
-            say(f"No token saved. Make one any time with: cca token {acct.name}")
-            return False
+            return _no_new_token(acct)
         if not TOKEN_RE.fullmatch(token):
             say(red("That doesn't look like a token.") + f" Try again with: cca token {acct.name} --paste")
             return False
     say("Checking the token with one tiny request…")
-    ok, detail = verify_token(token)
+    ok, detail = verify_token(token, stored_signin(acct))
     if not ok:
         say(red("The token didn't work:"))
         say(dim(detail or "(no output)"))
@@ -3173,6 +3995,9 @@ def token_flow(acct, paste=False, intro=True):
             return False
     ends = save_token(acct, token, parse_validity(valid_for), ok, valid_for)
     say(green("✓ ") + f"Saved '{acct.name}''s 1-year token (until {short_date(ends)}).")
+    take_over(acct)   # at once, if the account was on an older one or its sign-in is about to end
+    if not on_token(acct):
+        say("  cca moves the account to it by itself before the sign-in ends.")
     return True
 
 
@@ -3206,25 +4031,25 @@ def take_flags(args, flags):
 def print_banner(acct, mode, li, ti, why=None):
     email = li["email"] or acct.meta().get("email") or "?"
     now = time.time()
-    because = f" · {why}" if why else ""
-    if mode == "login":
-        tail = f"sign-in until {short_date(li['expires'])}" if li["expires"] else "signed in"
-        say(dim("▸ Claude account: ") + bold(acct.name) + dim(f" · {email} · {tail}{because}"))
-        if li["expires"] and li["expires"] - now < WARN_LOGIN:
-            after = " (the 1-year token takes over after that)" if token_usable(ti) else ""
-            warn(f"'{acct.name}''s sign-in ends {until(li['expires'])}{after}. Renew it: cca login {acct.name}")
+    if mode == "token" or li["token"]:
+        ends = (ti or li)["expires"]
+        tail = "1-year token" + (f" until {short_date(ends)}" if ends else "")
     else:
-        say(dim("▸ Claude account: ") + bold(acct.name) + dim(f" · {email} · 1-year token{because}"))
-        if login_usable(li):
-            why = "You chose the token (--token)"
-        elif li["signed_in"] and li["expires"]:
-            why = f"The sign-in ended {short_date(li['expires'])}"
-        else:
-            why = "There's no sign-in"
-        say(dim(f"  {why}, so Claude in Chrome and claude.ai connectors are off in this session."
-                + ("" if login_usable(li) else f" Get them back: cca login {acct.name}")))
-    if ti and ti["expires"] and ti["expires"] - now < WARN_TOKEN:
-        warn(f"'{acct.name}''s 1-year token ends {until(ti['expires'])}. Make a new one: cca token {acct.name}")
+        tail = f"sign-in until {short_date(li['expires'])}" if li["expires"] else "signed in"
+    say(dim("▸ Claude account: ") + bold(acct.name) + dim(f" · {email} · {tail}" + (f" · {why}" if why else "")))
+    if mode == "token" and login_usable(li) and not li["token"]:
+        say(dim(f"  You chose the token (--token), so {TOKEN_LACKS} are off in this session."))
+    elif mode == "token" or (li["token"] and now - ((ti or {}).get("since") or 0) < LOGIN_EARLY):
+        # said in the first days only: after that the account just works
+        say(dim(f"  {TOKEN_LACKS} are off on a token. Need them? cca login {acct.name}"))
+    elif not li["token"] and li["expires"] and li["expires"] - now < WARN_LOGIN and not token_usable(ti):
+        when = until(li["expires"]) if li["expires"] - now > LOGIN_EARLY else f"any time now, by {short_date(li['expires'])}"
+        none = "Anthropic no longer takes its 1-year token" if token_live(ti) else "it has no 1-year token"
+        warn(f"'{acct.name}''s sign-in ends {when}, and {none}. One code from its owner settles it for a year: "
+             f"cca login {acct.name}")
+    if token_usable(ti) and ti["expires"] and ti["expires"] - now < WARN_TOKEN:
+        warn(f"'{acct.name}''s 1-year token ends {until(ti['expires'])}. One sign-in makes a new one: "
+             f"cca login {acct.name}")
 
 
 def launch(acct, args, force=None, why=None, ask=True, wait=0):
@@ -3235,6 +4060,10 @@ def launch(acct, args, force=None, why=None, ask=True, wait=0):
     if not acct.exists():
         die(f"There's no account called '{acct.name}'. `cca ls` lists them.")
     notes, carried = prepare(acct)
+    if not force:
+        if takeover_due(acct):   # asking Anthropic about the token can take a few seconds
+            say(dim(f"  '{acct.name}''s sign-in is at its end, so its 1-year token takes over…"))
+        settle(acct)
     try:
         mode, li, ti = choose_auth(acct, force)
     except NeedsSignIn as e:
@@ -3256,6 +4085,8 @@ def launch(acct, args, force=None, why=None, ask=True, wait=0):
     if carried:
         say(dim(f"  '{acct.name}' keeps its own settings for: {', '.join(sorted(carried))}"))
     env = account_env(acct, mode, token)
+    if mode == "token" or li["token"]:
+        env["CCA_ON_TOKEN"] = "1"   # switch_in_place: Claude Code decides about Chrome when a session starts
     if seat_ok(acct, mode):
         try:
             env["CLAUDE_CONFIG_DIR"] = str(make_seat(acct))
@@ -3296,32 +4127,54 @@ def cmd_run(args):
 def offer_token(acct, ti=None):
     """Ask before making a 1-year token: the account's owner can see it."""
     say("")
-    if ti and ti.get("expires"):
-        say(f"'{acct.name}''s 1-year token ends {until(ti['expires'])}.")
-    say("A 1-year token keeps this account working after the sign-in ends (about a month),")
-    say("with no new code. The account's owner can see it at claude.ai/settings/claude-code")
-    say("and revoke it there, so make one only if they're fine with that.")
+    if ti and ti.get("refused"):
+        say(f"Anthropic no longer takes '{acct.name}''s 1-year token.")
+    elif ti and ti.get("expires"):
+        say(f"'{acct.name}''s 1-year token ended {short_date(ti['expires'])}.")
+    say("With a 1-year token this account goes on after the sign-in ends (about a month), with")
+    say("no new code: one more click in the same browser now. The account's owner can see it at")
+    say("claude.ai/settings/claude-code and revoke it there, so make one only if they're fine")
+    say("with that.")
     return confirm("Make a 1-year token now?", default=True)
 
 
 def renew(acct, email=None, sso=False, offer=True):
-    """Sign the account in (in its own browser), then offer a 1-year token if
-    it has none or it ends within 60 days. True when signed in."""
-    if email:
-        meta = acct.meta()
-        meta["email"] = email
-        acct.save_meta(meta)
+    """Sign the account in (in its own browser) and, while that browser is signed in, make its 1-year token anew:
+    a code from the account's owner is the hard part, so one renews both, the month and the year. The token that's
+    there is tried first (a new sign-in may have ended it), and one made in the last week stays. The first one is
+    asked about, since the owner can see it; a new one in its place isn't. True when signed in."""
+    if email and not acct.meta().get("token"):   # (with a token there, only once that person has signed in)
+        acct.update_meta(lambda meta: meta.update(email=email))
     was_running = bool(browser_pids(acct))
     try:
         if not login_flow(acct, email, sso):
             return False
-        ti = token_info(acct)
-        if offer and _tty(0) and (not ti or not ti["expires"] or ti["expires"] - time.time() < 60 * DAY):
-            if offer_token(acct, ti):
-                token_flow(acct, intro=False)
+        if offer and _tty(0):
+            renew_token(acct)
     finally:
         close_browser(acct, was_running)
     return True
+
+
+def renew_token(acct):
+    """The year, right after a sign-in (see renew)."""
+    ti, works = token_info(acct), None
+    if token_usable(ti):
+        say(dim("Trying its 1-year token…"))
+        works = check_token(acct, timeout=20)[0]
+        ti = token_info(acct)
+    if not token_usable(ti):
+        return offer_token(acct, ti) and token_flow(acct, intro=False)
+    ends = f" (until {short_date(ti['expires'])})" if ti["expires"] else ""
+    if time.time() - (ti["created"] or 0) < TOKEN_FRESH:
+        say(green("✓ ") + f"Its 1-year token is new as well{ends}, and goes on by itself when this sign-in ends.")
+        return True
+    if works:
+        say(green("✓ ") + f"Its 1-year token still works{ends}.")
+    say("")
+    say(bold("Now the year, with the same code: ") + "click Authorize in that browser, and a new 1-year token")
+    say("takes the old one's place, from today. (Not now? Ctrl-C: the old one stays.)")
+    return token_flow(acct, intro=False)
 
 
 def cmd_add(args):
@@ -3385,9 +4238,13 @@ def cmd_token(args):
         close_browser(acct, was_running)
 
 
-def describe_signin(li):
+def describe_signin(li, ti=None):
+    if standing(li, ti) == "token":
+        return "on its 1-year token"
+    if li["token"]:
+        return "needs a sign-in"
     if not li["signed_in"]:
-        return "not signed in"
+        return "ended" if li["ended"] else "not signed in"
     if not li["expires"]:
         return "signed in"
     if li["expires"] <= time.time():
@@ -3400,6 +4257,8 @@ def describe_token(ti):
         return "—"
     if ti["expires"] and ti["expires"] <= time.time():
         return f"ended {short_date(ti['expires'])}"
+    if ti.get("refused"):
+        return "no longer accepted"
     return f"until {short_date(ti['expires'])}" if ti["expires"] else "saved"
 
 
@@ -3423,7 +4282,7 @@ def accounts_table(marked):
             (shown(name), "1;36" if name == marked else "1"),
             (usage_text(u), "".join(_c(c, t) for t, c in usage_segments(u))),
             (li["email"] or "—", ""),
-            (describe_signin(li), sgr),
+            (describe_signin(li, ti), sgr),
             (describe_token(ti), "2" if describe_token(ti) == "—" else ""),
             (str(n) if n else "—", "32" if n else "2"),
             (", ".join(folders) or "—", "2" if not folders else ""),
@@ -3454,8 +4313,8 @@ def cmd_ls(args):
         print(f"● = the account plain `claude` uses here ({here_choice.why}).")
     elif here_choice:
         print(f"Plain `claude` here runs as it is: {here_choice.why}.")
-    print("LIMITS LEFT: the 5-hour and weekly plan limits, checked with Anthropic just now. An age, like (3 h ago),")
-    print("means an account couldn't be checked (`cca usage` says why) and shows what its status line last saw.")
+    print("LIMITS LEFT: the 5-hour and weekly plan limits, checked with Anthropic just now (an account on its 1-year")
+    print("token: in the last 15 minutes). An age, like (3 h ago), means the figures are that old: `cca usage` says why.")
     return 0
 
 
@@ -3484,7 +4343,7 @@ def cmd_usage(args):
     if flags.get("--check"):   # the live check's own process (start_usage_check starts it)
         return check_usage(pos)
     if not flags.get("--cached"):
-        fresh_usage()
+        fresh_usage(looking=not flags.get("--json"))   # a desktop card asks all day long, whoever looks at it
     rows = usage_rows()
     seen = [r for r in rows if r["reported"]]
     latest = max(seen, key=lambda r: r["reported"])["name"] if seen else None
@@ -3632,12 +4491,16 @@ def cmd_use(args):
 # The question is Claude Code's own; cca can't answer it for you.
 #
 # Sessions without a seat reopen instead (see handoff): your default account
-# (its .claude.json isn't in its folder), an account on its 1-year token (Claude
-# Code takes that from an environment variable, once), macOS (the sign-in is in
-# the Keychain, under the folder's path), Windows, and CCA_SEATS=0.
+# (its .claude.json isn't in its folder), an account whose 1-year token goes
+# through an environment variable (--token, or no sign-in saved: Claude Code
+# reads that once), macOS (the sign-in is in the Keychain, under the folder's
+# path), Windows, and CCA_SEATS=0.
 
 def seats_dir():
     return CCA_HOME / "seats"
+
+
+MENDED = []   # the seats this run of cca has put back (see tend_seats)
 
 
 def seat_of(cfg):
@@ -3663,37 +4526,190 @@ def _point(link, target):
         raise
 
 
-def prune_seats():
-    """Seats no running claude uses any more. A seat is kept a minute after it's
-    made or turned: cca makes it just before Claude Code starts in its place."""
-    d = seats_dir()
+# What keeps the seats in place. Claude Code says "Not logged in" the moment its link is gone, and makes a folder of
+# its own there for whatever it saves next. So each seat's account is noted beside it (.<pid>.at), and a seat that's
+# lost is put back from that: before a message goes out (the mod looks), on every open session's timer and under any
+# cca command. A session counts as running for as long as its process number is alive, which every process may see;
+# what it runs with isn't always readable (Linux hides that from a process in another group: `sg docker`, say).
+
+SEAT_KEPT = DAY   # an ended session's seat stays this long: an agent it left in the background may still use it
+SEAT_FILE_RE = re.compile(r"^\.{1,2}(\d+)\.(at|seen|[0-9a-f]{8})(\..+)?$")
+
+
+def _pid_start(pid):
+    """When a process started (clock ticks since the computer did), or None once it has ended. Another one that
+    gets its number later started at another time."""
     try:
-        entries = list(d.iterdir())
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _pid_space():
+    """Whose process numbers these are: a container has its own, and can't tell which sessions run outside it."""
+    try:
+        return os.readlink("/proc/self/ns/pid")
     except OSError:
+        return ""
+
+
+def _seat_note(seat):
+    return seat.with_name(f".{seat.name}.at")
+
+
+def _note_seat(seat, to):
+    write_json(_seat_note(seat), {"to": str(to), "start": _pid_start(seat.name), "pids": _pid_space()})
+
+
+def _look_at_seat(seat):
+    """Where the seat leads (None when the link is gone), its note ({} without one), and whether its session runs."""
+    to, note, start = _link_target(seat), try_json(_seat_note(seat), None), _pid_start(seat.name)
+    note = note if isinstance(note, dict) and isinstance(note.get("to"), str) else {}
+    return to, note, start is not None and note.get("start") in (None, start)
+
+
+def _seat_in_order(seat, space):
+    to, note, runs = _look_at_seat(seat)
+    if note.get("pids") not in (None, space):
+        return True   # it belongs to another container, or to the computer outside this one
+    ended = note.get("ended")
+    if runs:
+        return (note.get("to") == to and not ended) if to else not note   # (lost, with nothing to put it back from)
+    return bool(to and isinstance(ended, (int, float)) and time.time() - ended < SEAT_KEPT)
+
+
+def tend_seats():
+    """Keep the seats in order: note where each one leads, put back one a running session has lost, and remove
+    those of sessions that ended a while ago. Returns the seats it put back (their numbers). With nothing to do
+    it only reads a few small files."""
+    d, back, over = seats_dir(), [], []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return back
+    files = [(n, SEAT_FILE_RE.match(n)) for n in names]
+    seats = {n for n in names if n.isdigit()} | {m.group(1) for _n, m in files if m and m.group(2, 3) == ("at", None)}
+    space = _pid_space()
+    due = sorted(n for n in seats if not _seat_in_order(d / n, space))
+    if not due:
+        return back
+    with locked_within(d / ".lock", 10) as mine:
+        for n in due if mine else ():
+            seat = d / n
+            if _seat_in_order(seat, space):   # another cca was at it
+                continue
+            to, note, runs = _look_at_seat(seat)
+            try:
+                if runs and to:
+                    _note_seat(seat, to)
+                elif runs:
+                    if _put_back(seat, note["to"]):
+                        back.append(int(n))
+                elif not to:   # it ended without its seat
+                    _set_aside(seat, note.get("to"))
+                    _seat_note(seat).unlink(missing_ok=True)
+                elif not note.get("ended"):
+                    write_json(_seat_note(seat), {"start": 0, "pids": space, **note, "to": to, "ended": time.time()})
+                else:
+                    over.append(seat)
+            except OSError:
+                pass   # at the next look
+        used = _seats_in_use() if over else None
+        for seat in over if used is not None else ():
+            if str(seat) in used:   # asked again in a day
+                write_json(_seat_note(seat), {**_look_at_seat(seat)[1], "ended": time.time()})
+            else:
+                seat.unlink(missing_ok=True)
+                _seat_note(seat).unlink(missing_ok=True)
+        for n, m in files if mine else ():   # beside seats that are gone, and what a write that was cut off left
+            try:
+                if m and (time.time() - (d / n).lstat().st_mtime > 3600 if m.group(3) or len(m.group(2)) == 8
+                          else m.group(2) == "seen" and not (d / m.group(1)).is_symlink()):
+                    (d / n).unlink()
+            except OSError:
+                pass
+    return back
+
+
+def _put_back(seat, to):
+    """Have a lost seat lead to its account's folder again."""
+    if not os.path.isdir(to):
+        return False
+    for _ in range(50):
+        _set_aside(seat, to)
+        try:
+            _point(seat, to)
+            return True
+        except OSError:   # Claude Code has made its folder there again meanwhile
+            time.sleep(0.02)
+    return False
+
+
+def _set_aside(seat, to=None):
+    """Move the folder that stands where a seat should be to ~/.claude-accounts/stray, and what was saved in it
+    of the history all accounts share (the conversation, above all) to where it belongs. Nothing is deleted."""
+    if seat.is_symlink() or not seat.is_dir():
         return
-    used = {cfg for _pid, cfg in _claude_procs()} if entries else set()
-    now = time.time()
-    for p in entries:
+    stray = CCA_HOME / "stray" / f"{time.strftime('%Y-%m-%d')}-{seat.name}-{os.urandom(3).hex()}"
+    stray.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.rename(seat, stray)
+    home = Path(to or DEFAULT_DIR)
+    for name in SHARED_HISTORY:
+        top = stray / name
+        found = [top] if top.is_file() else [Path(r) / f for r, _dirs, fs in os.walk(top) for f in fs]
+        for src in found:
+            dst = home / src.relative_to(stray)
+            try:
+                if src.is_symlink():
+                    continue
+                if not os.path.lexists(dst):
+                    dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    shutil.move(src, dst)
+                elif src.suffix == ".jsonl":   # a conversation, or the prompt history: it goes on in the same file
+                    _append_lines(dst, src.read_bytes())
+                    src.unlink()
+            except OSError:
+                pass   # it stays in stray/
+
+
+def _append_lines(path, data):
+    """Add whole lines to a file others may be adding to as well."""
+    fd = os.open(path, os.O_RDWR | os.O_APPEND)
+    try:
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            data = b"\n" + data
+        while data:
+            data = data[os.write(fd, data):]
+    finally:
+        os.close(fd)
+
+
+def _seats_in_use():
+    """The folders running programs were started with. A session's background agents outlive it, and not all of
+    them go by the name of claude. None when a claude of yours can't be looked into from here."""
+    used, mark = set(), b"CLAUDE_CONFIG_DIR="
+    for _pid, cfg in _claude_procs():
+        if cfg is None:
+            return None
+        used.add(cfg)
+    for p in _proc_pids():
         try:
-            if p.name.isdigit() and p.is_symlink() and str(p) not in used and now - p.lstat().st_mtime > 60:
-                p.unlink()
+            with open(f"/proc/{p}/environ", "rb") as f:
+                used |= {os.fsdecode(kv[len(mark):]) for kv in f.read().split(b"\0") if kv.startswith(mark)}
         except OSError:
             pass
-    for p in entries:   # the limits a seat's status line saw last (see STATUSLINE_SH), once the seat is gone
-        n = p.name
-        try:
-            if n.startswith(".") and n.endswith(".seen") and not (d / n[1:-5]).is_symlink():
-                p.unlink()
-        except OSError:
-            pass
+    return used
 
 
 def make_seat(acct):
     """The seat for the session that starts in this process (exec keeps the pid)."""
     d = seats_dir()
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
-    prune_seats()
     seat = d / str(os.getpid())
+    _note_seat(seat, acct.claude)   # first: a note from a process that had this number before says "ended"
+    _set_aside(seat)
     _point(seat, acct.claude)
     return seat
 
@@ -3737,7 +4753,9 @@ def turn_seat(seat, acct):
                 if not lock.acquire(wait=30):
                     die(f"Not switched: a session kept the sign-in in {tilde(f)} busy for 30 s. Try again.")
                 held.append(lock)
-        _point(seat, acct.claude)
+        with locked_within(seats_dir() / ".lock", 5):
+            _point(seat, acct.claude)
+            _note_seat(seat, acct.claude)
     finally:
         for lock in reversed(held):
             lock.release()
@@ -3780,6 +4798,7 @@ def switch_in_place(sess, name):
     acct = get_account(name)
     if acct.name == cur.name or not cur.exists():
         return None
+    settle(acct)
     try:
         mode = choose_auth(acct)[0]
     except NeedsSignIn:
@@ -3795,6 +4814,9 @@ def switch_in_place(sess, name):
         "\"This session belongs to another account\". Send it again, choose \"Copy to … and continue\" "
         f"(Enter alone exits), then \"Continue\". The copy stays on this computer; the original stays with "
         f"'{cur.name}'.")
+    if os.environ.get("CCA_ON_TOKEN") and not on_token(acct):
+        say("Claude in Chrome and claude.ai connectors stay off in this session, because it started on a 1-year "
+            f"token. To have them on '{acct.name}': /exit, then claude @{acct.name} -c")
     return 0
 
 
@@ -3821,6 +4843,7 @@ class Session:
         cfg = env.get("CLAUDE_CONFIG_DIR")
         self.account = account_for_config_dir(cfg) if cfg else DEFAULT
         self.seat = seat_of(cfg)   # on Linux: the link it runs through, which a switch turns
+        self.lost = bool(HAS_PROC and cfg and not self.seat and Path(cfg).parent == seats_dir())   # and it's gone
         self.inside = bool(SESSION_ID_RE.match(self.id) and self.pid)
 
     def waiting_shell(self):
@@ -3955,6 +4978,7 @@ def cmd_switch(args):
         # sign-in, or about the folder, is refused here, while this session is still open to choose another.
         acct = get_account(pos[0])
         if not acct.is_default:
+            settle(acct)
             try:
                 choose_auth(acct)
             except NeedsSignIn as e:
@@ -4371,7 +5395,7 @@ def ask_switch(sess):
 def slash_complete(sess):
     """Account names for the mod's typeahead, each with its limits and sign-in.
     Answers at once; the check it starts shows in the next suggestions."""
-    start_usage_check()
+    start_usage_check(looking=False)   # every session runs this as it starts
     rows = []
     for n in [DEFAULT] + account_names():
         u = plan_usage(Account(n))
@@ -4440,11 +5464,11 @@ def md_usage(u):
 
 
 def md_signin(li, ti):
-    text = describe_signin(li)
-    if login_usable(li):
-        soon = li["expires"] and li["expires"] - time.time() < WARN_LOGIN
-        return ("🟡 " if soon else "🟢 ") + text
-    return ("🟡 " if token_usable(ti) else "🔴 ") + text
+    text, on = describe_signin(li, ti), standing(li, ti)
+    if not on:
+        return "🔴 " + text
+    soon = on == "login" and not token_usable(ti) and li["expires"] and li["expires"] - time.time() < WARN_LOGIN
+    return ("🟡 " if soon else "🟢 ") + text
 
 
 def accounts_markdown(marked):
@@ -4489,8 +5513,8 @@ def slash_accounts(sess):
     fresh_usage()
     lines += accounts_markdown(sess.account if sess.inside else None)
     lines.append("")
-    lines.append("_Limits left: 5-hour and weekly, checked with Anthropic just now (an age means an account "
-                 "couldn't be checked: what its status line last saw). 🟢 plenty · 🟡 getting low · 🔴 nearly out._")
+    lines.append("_Limits left: 5-hour and weekly, checked with Anthropic just now, or in the last 15 minutes on a "
+                 "1-year token (an age means the figures are that old). 🟢 plenty · 🟡 getting low · 🔴 nearly out._")
     lines.append("")
     lines.append("`/account-switch <name>` moves this conversation · `/account-map <name>` sets this project's account")
     say("\n".join(lines))
@@ -4633,6 +5657,8 @@ def prune_renamed():
     if not links:
         return
     counts = count_sessions(raw=True)
+    if counts.unseen:
+        return   # it may be on one of them
     for link in links:
         if not counts.get(str(link / "claude")):
             try:
@@ -4670,10 +5696,11 @@ def cmd_rename(args):
     if browser_pids(acct):
         die(f"Close {old}'s browser window first: its profile is in use.")
     src, dst = acct.dir, acct.dir.parent / new
-    running = count_sessions().get(str(acct.claude), 0)
+    counts = count_sessions()
+    running = counts.get(str(acct.claude), 0)
     with locked(CCA_HOME / "config.lock"):
         os.rename(src, dst)
-        if running:
+        if running or counts.unseen:   # (one that can't be looked into may be on it)
             _make_link(new if not IS_WIN else dst, src)  # its running sessions keep their folder
         meta = try_json(dst / "account.json", {})
         if isinstance(meta, dict) and "name" in meta:
@@ -4697,9 +5724,13 @@ def cmd_rm(args):
     acct = get_account(pos[0])
     if acct.is_default:
         die("cca can't remove your default account.")
-    running = count_sessions().get(str(acct.claude), 0)
+    counts = count_sessions()
+    running = counts.get(str(acct.claude), 0)
     if running and not opt.get("--force"):
         die(f"'{acct.name}' has {running} Claude session(s) running. Close them first (or add --force).")
+    if counts.unseen and not opt.get("--force"):
+        die(f"A Claude session is running that this terminal can't look into (is it in another group, as after "
+            f"`sg` or `newgrp`?), and it may be on '{acct.name}'. Try in a normal terminal (or add --force).")
     say(f"This deletes '{acct.name}' from this computer: its sign-in, 1-year token and browser profile.")
     say("Your shared history, memory and settings stay.")
     if not opt.get("--yes"):
@@ -4955,6 +5986,12 @@ def cmd_doctor(args):
     else:
         note("Shell setup is off: plain `claude` ignores folder mappings, and `claude @name` and "
              "`cca use` aren't there. Turn it on: cca setup-shell")
+    if MENDED:
+        good(f"Put back the sign-in link of {len(MENDED)} running session(s) that had lost it.")
+    stray = [p for p in (CCA_HOME / "stray").glob("*") if p.is_dir()]
+    if stray:
+        note(f"{tilde(CCA_HOME / 'stray')} keeps what {len(stray)} session(s) saved after they had lost their sign-in link. "
+             "Their conversations are back in your history; the rest is Claude Code's own and can go.")
     li = login_info(Account(DEFAULT))
     good(f"default: {li['email'] or '?'}, sign-in {describe_signin(li)}")
     now = time.time()
@@ -4966,20 +6003,24 @@ def cmd_doctor(args):
                 note(n)
             sync_settings(a)
             seed_global_json(a)
+        ti = token_info(a)
+        if token_live(ti) and (ti["refused"] or not ti["verified"] or now - (ti["checked"] or 0) > 30 * DAY):
+            check_token(a)
+        take_over(a)
         li, ti, meta = login_info(a), token_info(a), a.meta()
-        ok_token = token_usable(ti)
-        if not li["signed_in"]:
-            (note if ok_token else bad)(f"{name}: not signed in{' (running on its 1-year token)' if ok_token else ''}. "
-                                        f"Sign in: cca login {name}")
-        elif li["expires"] and li["expires"] <= now:
-            (note if ok_token else bad)(f"{name}: sign-in ended {short_date(li['expires'])}"
-                                        f"{' (running on its 1-year token)' if ok_token else ''}. Renew: cca login {name}")
-        elif li["expires"] and li["expires"] - now < WARN_LOGIN:
-            note(f"{name}: sign-in ends {until(li['expires'])}. Renew: cca login {name}")
+        on, who = standing(li, ti), li["email"] or "?"
+        if on == "token":
+            good(f"{name}: {who}, on its 1-year token until {short_date((ti or li)['expires'])}. "
+                 f"{TOKEN_LACKS} need a sign-in: cca login {name}")
+        elif not on:
+            bad(f"{name}: {describe_signin(li, ti)}. Sign in: cca login {name}")
+        elif li["expires"] and li["expires"] - now < WARN_LOGIN and not token_usable(ti):
+            note(f"{name}: sign-in ends {until(li['expires'])}, and no 1-year token follows it. Do both: "
+                 f"cca login {name}")
         else:
-            good(f"{name}: {li['email'] or '?'}, sign-in {describe_signin(li)}")
-        if meta.get("email") and li["email"] and meta["email"].lower() != li["email"].lower():
-            bad(f"{name}: signed in as {li['email']}, but it was set up for {meta['email']}. Fix: cca login {name}")
+            good(f"{name}: {who}, sign-in {describe_signin(li)}")
+        if someone_else(a):
+            bad(f"{name}: signed in as {someone_else(a)}, but it was set up for {meta.get('email')}. Fix: cca login {name}")
         default_email = login_info(Account(DEFAULT))["email"]
         if li["email"] and default_email and li["email"].lower() == default_email.lower():
             bad(f"{name}: signed in as your default account ({li['email']}). Fix: cca login {name}")
@@ -4988,17 +6029,24 @@ def cmd_doctor(args):
             if mode != 0o600:
                 os.chmod(a.token_file, 0o600)
                 note(f"{name}: tightened the token file to owner-only (was {oct(mode)}).")
-            if not ok_token:
-                bad(f"{name}: 1-year token ended {short_date(ti['expires'])}. New one: cca token {name}")
+            if not token_live(ti):
+                bad(f"{name}: 1-year token ended {short_date(ti['expires'])}. New one: cca login {name}")
+            elif ti["refused"]:
+                bad(f"{name}: Anthropic no longer takes its 1-year token (its owner may have revoked it). "
+                    f"New one: cca login {name}")
             elif ti["expires"] and ti["expires"] - now < WARN_TOKEN:
-                note(f"{name}: 1-year token ends {until(ti['expires'])}. New one: cca token {name}")
-            else:
-                good(f"{name}: 1-year token {describe_token(ti)}" + ("" if ti.get("verified") else " (not checked)"))
+                note(f"{name}: 1-year token ends {until(ti['expires'])}. New one: cca login {name}")
+            elif on != "token":
+                good(f"{name}: 1-year token {describe_token(ti)}" + ("" if ti.get("verified") else " (not checked)")
+                     + ", which takes over before the sign-in ends")
         else:
             note(f"{name}: no 1-year token, so it stops when the sign-in ends. Make one: cca token {name}")
         own = account_settings_diff(a)
         if own:
             note(f"{name}: keeps its own settings for {', '.join(sorted(own))}. To drop them: cca reset-settings {name}")
+    if saved_token_works() is False:
+        note("This Claude Code doesn't take a 1-year token saved as a sign-in, so sessions get it in their environment. All "
+             "goes on, but /account-switch reopens a session on one.")
     for r in load_config()["routes"]:
         if not Account(r["account"]).exists():
             bad(f"{tilde(r['path'])} is mapped to '{r['account']}', which doesn't exist. Fix: cca unmap {shlex.quote(tilde(r['path']))}")
@@ -5025,13 +6073,19 @@ def _left(ts, short=False):
 def account_state(acct):
     """A few words for the picker, and their colour."""
     li, ti = login_info(acct), token_info(acct)
-    if login_usable(li):
+    on = standing(li, ti)
+    if on == "token":
+        ends = (ti or li)["expires"]
+        return ("1-year token" + (f" · {_left(ends)}" if ends else ""),
+                "33" if ends and ends - time.time() < WARN_TOKEN else "32")
+    if on == "login":
         if not li["expires"]:
             return "signed in", "32"
-        return f"signed in · {_left(li['expires'])}", "33" if li["expires"] - time.time() < WARN_LOGIN else "32"
-    if token_usable(ti):
-        return "1-year token only", "33"
-    return ("sign-in ended" if li["signed_in"] else "not signed in"), "31"
+        soon = li["expires"] - time.time() < WARN_LOGIN and not token_usable(ti)
+        return f"signed in · {_left(li['expires'])}", "33" if soon else "32"
+    if li["token"]:
+        return "needs a sign-in", "31"
+    return ("sign-in ended" if li["signed_in"] or li["ended"] else "not signed in"), "31"
 
 
 def _fit(segments, width):
@@ -5159,8 +6213,12 @@ class Picker:
             signin = "signed in" if li["signed_in"] else "not signed in"
         if n == DEFAULT:
             token = "your own ~/.claude"
+        elif standing(li, ti) == "token":
+            signin = f"on its 1-year token until {short_date((ti or li)['expires'])}"
+            token = "Claude in Chrome and connectors need a sign-in (l)"
         elif ti:
-            token = (f"1-year token until {short_date(ti['expires'])}" if token_usable(ti)
+            token = ("Anthropic no longer takes its 1-year token" if token_live(ti) and ti["refused"] else
+                     f"1-year token until {short_date(ti['expires'])}, which takes over by itself" if token_usable(ti)
                      else f"1-year token ended {short_date(ti['expires'])}")
         else:
             token = "no 1-year token"
@@ -5404,7 +6462,7 @@ Inside Claude (they run on this computer, so they work at a limit too)
   /account-map [name|--off]   always use an account in this project
   /account-global [name|--off]  the account for every project without a mapping
   /account-use [name|--off]   this terminal's account once this session ends
-  /account-login [name]       renew a sign-in, then carry on
+  /account-login [name]       renew the sign-in and the 1-year token, then carry on
   /account-add <name> [email] add an account, then carry on
   /account-rename <name> <new>  rename an account
   ! cca switch <name>         the same switch, if a client's policy hides those
@@ -5417,7 +6475,8 @@ Accounts
   cca add <name> --email E    add an account: sign in once, then a 1-year token
   cca ls                      accounts, limits left, when sign-ins and tokens end
   cca usage [--json]          just the limits left, checked live (--json for desktop widgets)
-  cca login <name>            renew the sign-in, in that account's own browser
+  cca login <name>            renew the sign-in and the 1-year token with one code, in that
+                              account's own browser (--no-token: only the sign-in)
   cca token <name> [--paste]  make a new 1-year token
   cca browser <name> [url]    open claude.ai in that account's own browser
   cca <name> [options]        start Claude as that account (cca acme -c)
@@ -5439,8 +6498,12 @@ your default account, it closes and reopens there. Either way Claude Code asks
 once before the conversation moves: choose "Copy to <account> and continue".
 CCA_SEATS=0 makes every switch reopen the session.
 
-A sign-in lasts about a month. The 1-year token keeps an account working after
-that (chats only: Claude in Chrome and claude.ai connectors need the sign-in).
+A sign-in lasts about a month, and renewing it takes a code from the account's
+owner. The 1-year token doesn't: cca moves an account to it a few days before its
+sign-in ends, in open sessions too, so nobody is asked for a code until the
+year is over. On the token, Claude in Chrome, claude.ai connectors, artifacts
+and Remote Control are off. Whenever you have a code, `cca login <name>` renews
+both: everything is back for a month, and the year starts again.
 """
 
 
@@ -5452,9 +6515,15 @@ def main(argv):
     if cmd in ("-V", "--version", "version"):
         print(f"cca {VERSION}")
         return 0
+    try:   # first: a command inside a session asks the session's seat which account it's on
+        MENDED.extend(tend_seats())
+    except Exception:  # noqa: BLE001 - housekeeping, and it runs before every command: it must never stop one
+        pass
     try:
-        if cmd != "usage":
+        if cmd not in ("usage", "keep"):
             install_helpers()  # keeps the shell snippet and helpers in step with this version
+        if cmd not in ("keep", "shell-init", "rm", "remove", "rename") and rest[:1] != ["--check"]:
+            start_keeper()
     except OSError:
         pass
     if not argv:
@@ -5465,7 +6534,7 @@ def main(argv):
         "which": cmd_which, "use": cmd_use, "pick": cmd_pick, "global": cmd_global, "rename": cmd_rename, "switch": cmd_switch,
         "browser": cmd_browser, "doctor": cmd_doctor, "rm": cmd_rm, "remove": cmd_rm,
         "reset-settings": cmd_reset_settings, "setup-shell": cmd_setup_shell, "shell-init": cmd_shell_init,
-        "slash": cmd_slash, "carry-on": cmd_carry_on, "usage": cmd_usage,
+        "slash": cmd_slash, "carry-on": cmd_carry_on, "usage": cmd_usage, "keep": cmd_keep,
     }
     if cmd in table:
         return table[cmd](rest) or 0
@@ -5473,7 +6542,7 @@ def main(argv):
         return run_auto(argv) or 0
     if canon(cmd) == DEFAULT or (NAME_RE.match(cmd) and Account(cmd).exists()):
         return cmd_run([cmd, *rest]) or 0
-    near = did_you_mean(cmd, sorted(c for c in COMMANDS if c not in ("slash", "carry-on", "shell-init"))
+    near = did_you_mean(cmd, sorted(c for c in COMMANDS if c not in HIDDEN)
                         + [shown(n) for n in [DEFAULT] + account_names()])
     die(f"'{cmd}' isn't a command or an account." + (f" Did you mean `cca {near[0]}`?" if near else "")
         + " See `cca help`.")

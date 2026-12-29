@@ -59,7 +59,8 @@ for f in binp.iterdir():
 
 ENV = {"HOME": str(home), "PATH": f"{binp}:{os.path.dirname(CLAUDE)}:/usr/bin:/bin", "TERM": "xterm-256color",
        "LANG": "C.UTF-8", "STUB_LOG": str(stub_log), "CCA_CHROME": "google-chrome",
-       "DISABLE_AUTOUPDATER": "1", "NO_COLOR": "1", "CCA_CLAUDE_BIN": CLAUDE}
+       "DISABLE_AUTOUPDATER": "1", "NO_COLOR": "1", "CCA_CLAUDE_BIN": CLAUDE,
+       "CCA_OFFLINE": "1"}   # the made-up tokens below aren't asked about, except in step 4
 
 
 def cca(*args, timeout=120):
@@ -257,12 +258,14 @@ try:
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     bogus = "sk-ant-oat01-" + "x" * 95
-    ok, detail = mod.verify_token(bogus)
-    print("   bogus-token check:", ok, detail.replace("\n", " | ")[:300])
+    # (on Linux it goes in as the saved sign-in, so a 401 also says Claude Code still takes that shape)
+    verdict, _limits, detail = mod.ask_claude(mod.token_signin(bogus, None, {}))
+    print("   bogus-token check:", verdict, detail.replace("\n", " | ")[:300])
     low = detail.lower()
     flag_trouble = any(w in low for w in ("unknown option", "error: option", "unknown argument", "invalid option",
                                           "too many arguments"))
-    check("token check rejects a bogus token (auth error, not a flag error)", not ok and not flag_trouble, detail)
+    check("token check rejects a bogus token (auth error, not a flag error)", verdict is False and not flag_trouble,
+          f"{verdict} {detail}")
 
     # 5. real setup-token: the first screen through cca's emulator, and its URL through the shim
     stub_log.unlink(missing_ok=True)
@@ -301,6 +304,50 @@ try:
     r = cca("doctor")
     print("   doctor:\n   " + "\n   ".join((r.stdout + r.stderr).splitlines()))
     check("doctor runs", r.returncode in (0, 1) and "Traceback" not in r.stdout + r.stderr, r.stderr[-300:])
+
+    # 7b. an account whose sign-in has ended goes on its 1-year token, saved as its sign-in (Linux)
+    if mod.HAS_PROC:
+        r = cca("add", "c", "--email", "c@example.invalid", "--no-login")
+        c = home / ".claude-accounts/accounts/c"
+        (c / "token").write_text(bogus)
+        meta = json.loads((c / "account.json").read_text())
+        meta["token"] = {"created": time.time(), "expires": time.time() + 300 * 86400, "verified": True}
+        (c / "account.json").write_text(json.dumps(meta))
+        (c / "claude/.credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "", "refreshToken": "", "expiresAt": 0, "loginEnded": "time_limit",
+            "refreshTokenExpiresAt": int((time.time() - 3600) * 1000), "subscriptionType": "max",
+            "scopes": ["user:inference", "user:profile"]}}))
+        r = cca("run", "c", "--", "auth", "status", "--json")
+        try:
+            st = json.loads(r.stdout)
+        except ValueError:
+            st = {}
+        print("   on its token:", {k: st.get(k) for k in ("loggedIn", "loginExpiresAt", "subscriptionType")})
+        check("a 1-year token saved as the sign-in counts as signed in, with its plan and no end date",
+              st.get("loggedIn") is True and st.get("loginExpiresAt") is None and st.get("subscriptionType") == "max",
+              r.stdout[-300:] + r.stderr[-300:])
+
+        # 7c. a session that loses its seat (the link to its account's folder) has it back before its next
+        #     message goes out, and never says "Not logged in"
+        g = json.loads((c / "claude/.claude.json").read_text())
+        g["projects"] = {str(home): {"hasTrustDialogAccepted": True}}
+        (c / "claude/.claude.json").write_text(json.dumps(g))
+        t = Term(["/usr/bin/python3", str(CCA), "run", "c"], ENV, str(home))
+        try:
+            t.settle(quiet=3.0, cap=40)
+            seats = [p for p in (home / ".claude-accounts/seats").iterdir() if p.name == str(t.pid)]
+            check("a session runs in its seat", seats and seats[0].is_symlink(), t.text()[-600:])
+            seats[0].unlink()
+            (seats[0] / "plugins").mkdir(parents=True)   # what Claude Code does next
+            m = t.expect(r"API\s*Error|401|Please\s*run\s*/login", since=t.type("hello without a seat"))
+            check("a lost seat is put back before the message goes out", m and seats[0].is_symlink()
+                  and not re.search(r"Not\s*logged\s*in", t.text()), t.text()[-600:])
+        finally:
+            t.close()
+            kill_sandbox_procs()
+        for f in default.glob("projects/*/*.jsonl"):
+            f.unlink()   # step 8 counts the conversations
+        cca("rm", "c", "--yes")  # and picks from the list by position
 
     # 8. the / commands in a terminal with cca's shell setup. default uses a made-up
     #    API key and "b" a made-up 1-year token, so nothing reaches a model.
