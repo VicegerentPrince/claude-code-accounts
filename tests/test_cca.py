@@ -596,6 +596,39 @@ class CliTests(unittest.TestCase):
         self.assertIsNone(has("acme"))
         self.assertNotEqual(sb.run("question", "maybe").returncode, 0)
 
+    def test_why_a_turn_failed_is_read_from_the_conversation(self):
+        # the mod hears that a turn failed; Claude Code notes why in the conversation, a moment later
+        sb, sid = self.sb, "0f0e7a3c-1111-2222-3333-444455556666"
+        sb.add("acme", "dev@acme.test")
+        acme = sb.acct("acme") / "claude"
+        talk = sb.default / "projects" / "-work-p" / f"{sid}.jsonl"
+        talk.parent.mkdir(parents=True, exist_ok=True)
+
+        def line(uid, error, status, text, ago=3600):
+            at = time.strftime("%Y-%m-%dT%H:%M:%S.123Z", time.gmtime(time.time() - ago))
+            row = {"timestamp": at, "type": "assistant", "uuid": uid, "error": error, "isApiErrorMessage": True, "apiErrorStatus": status}
+            row["message"] = {"content": [{"type": "text", "text": text}]}
+            return json.dumps(row, separators=(",", ":")) + "\n"
+
+        def why(uid, session=sid):
+            r = sb.run("keep", "--failed", uid, CLAUDE_CONFIG_DIR=str(acme), CLAUDE_CODE_SESSION_ID=session, CLAUDE_PID="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+        long_ = json.dumps({"type": "user", "message": {"content": "x" * 400000}}) + "\n"
+        talk.write_text(line("u1", "authentication_failed", 401, "Please run /login") + long_ + line(
+            "u2", "rate_limit", 429, "You've hit your 5-hour limit") + '{"type":"user","message":{"content":"half a li')
+        limit = {"error": "rate_limit", "status": 429, "text": "You've hit your 5-hour limit"}
+        self.assertEqual(why("u2"), limit)
+        self.assertEqual(why("another"), {})   # not an earlier turn's reason
+        self.assertEqual(why("u2", session="../../x"), {})
+        with open(talk, "a") as f:
+            f.write("\n" + line("u3", "rate_limit", 429, "You've hit your 5-hour limit", ago=2))
+        self.assertEqual(why("another"), limit)   # its line under another id
+        later = threading.Timer(0.8, lambda: talk.write_text(line("u4", "authentication_failed", 403, "API Error: 403")))
+        later.start()
+        self.assertEqual(why("u4"), {"error": "authentication_failed", "status": 403, "text": "API Error: 403"})
+        later.join()
+
     def test_a_conversation_from_another_account_is_named_when_its_reopened(self):
         # with Claude Code's question off, cca says whose the conversation was
         sb, sid = self.sb, "0f0e7a3c-1111-2222-3333-444455556666"
@@ -2785,10 +2818,25 @@ class CarryOnTests(unittest.TestCase):
     def test_typeahead_names(self):
         sb = self.sb
         env = {"CLAUDE_CONFIG_DIR": str(sb.acct("acme") / "claude")}
+        p = sb.default / ".credentials.json"
+        mine, d = p.read_text(), json.loads(p.read_text())
+        d["claudeAiOauth"].update(accessToken="", refreshToken="")   # as Claude Code leaves a sign-in that ended
+        p.write_text(json.dumps(d))
         d = json.loads(sb.run("slash", "complete", **env).stdout)
         self.assertEqual(d["current"], "acme")
-        self.assertEqual([n["name"] for n in d["names"]], ["default", "acme", "globex"])
-        self.assertIn("signed in", d["names"][1]["description"])
+        # the ones that need a sign-in last, never first: a name picked in passing should be one that works
+        self.assertEqual([(n["name"], n["needs"]) for n in d["names"]],
+                         [("acme", False), ("globex", False), ("default", True)])
+        self.assertIn("signed in", d["names"][0]["description"])
+        for n, used in ("acme", 80), ("globex", 10):   # and the most left first, as in the list
+            kept = sb.acct(n) / "cache" / "cca" / "limits.json"
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            kept.write_text(json.dumps({"five_hour": {"used_percentage": used, "resets_at": time.time() + 3600}}))
+        d = json.loads(sb.run("slash", "complete", **env).stdout)
+        self.assertEqual([n["name"] for n in d["names"]], ["globex", "acme", "default"])
+        p.write_text(mine)
+        d = json.loads(sb.run("slash", "complete", **env).stdout)
+        self.assertEqual([n["needs"] for n in d["names"]], [False] * 3)
 
     def test_rename_an_account_and_your_default(self):
         sb = self.sb
@@ -3121,17 +3169,27 @@ class SeatTests(unittest.TestCase):
                       self.ran())
         # one that needs a sign-in first would close it: not now
         self.once.unlink()
-        p = self.globex / ".credentials.json"
-        d = json.loads(p.read_text())
-        d["claudeAiOauth"].update(accessToken="", refreshToken="")
-        p.write_text(json.dumps(d))
-        for args in ("globex", "--all-accounts"):
+        mine = self.sb.default / ".credentials.json"
+        kept = mine.read_text()
+        for p in self.globex / ".credentials.json", mine:
+            d = json.loads(p.read_text())
+            d["claudeAiOauth"].update(accessToken="", refreshToken="")
+            p.write_text(json.dumps(d))
+        closes = "closes the session and opens it again."
+        for args, why in (("globex", "**globex** needs a sign-in first, and that"),
+                          ("default", "**default** needs a sign-in first, and that"),
+                          ("--all-accounts", "The full list opens in your terminal, which")):
             self.switch(f"CCA_BUSY=1 cca slash account-switch {args}")
-            self.assertIn("Claude is still working, so nothing changed.", self.ran())
+            self.assertIn(f"Claude is still working, so nothing changed. {why} {closes}", self.ran())
             self.assertIn(f"now: {self.acme}", self.ran())
-            self.assertEqual(self.ran().count("**globex** needs a sign-in first, and that closes"), args == "globex")
             self.once.unlink()
-        self.assertEqual(len(self.sb.records("session")), 3)   # each stayed open
+        # your default account works, but its settings live elsewhere
+        mine.write_text(kept)
+        self.switch("CCA_BUSY=1 cca slash account-switch default")
+        self.assertTrue(self.ran().startswith(   # the first line is all that a notice shows
+            "Claude is still working, so nothing changed. Going to **default** closes the session and opens it again (your "
+            "default account keeps its settings outside its folder)."), self.ran())
+        self.assertEqual(len(self.sb.records("session")), 5)   # each stayed open
 
     def test_a_switch_after_a_limit_says_claude_carries_on(self):
         self.sb.run("question", "--off")

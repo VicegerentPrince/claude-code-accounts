@@ -124,9 +124,8 @@ CARRY_MAX_AGE = 120           # a note to carry a conversation on is acted on on
 CARRY_PROMPT_MAX = 4000       # the first message a carried-on session gets (`cca switch --then`)
 # The session a conversation carries on to starts with this message, after
 # `cca switch` and /account-switch alike, so the work goes on without anyone
-# typing: `claude --resume <id> "<message>"` sends it as the first prompt
-# (Muneeb, 6 Dec 2026: "when I do write Y and then hit enter, you still do not
-# continue"). {frm} and {to} are account names.
+# typing: `claude --resume <id> "<message>"` sends it as the first prompt.
+# {frm} and {to} are account names.
 CARRY_PROMPT = ("This conversation just moved from Claude account '{frm}' to '{to}'. "
                 "Carry on where you left off.")
 # A question on the way (another organisation, which account, sign in now?)
@@ -1562,6 +1561,35 @@ def fresh_usage(names=None, wait=CHECK_WAIT, looking=True):
 # `cca login <name>` puts a normal sign-in back for its month.
 SIGNIN_KEEPS = ("subscriptionType", "subscriptionTypeSource", "rateLimitTier", "accountUuid", "organizationUuid")
 RETRY_TAKEOVER = 15 * 60
+def why_it_failed(acct, sid, uid):
+    """Why a turn has just failed, as Claude Code notes it in the conversation, a moment behind the event: {"error": its
+    word for it, "status": the HTTP status, "text": what it showed}. `uid`: the id of that line; when it doesn't
+    turn up, the newest such line does if it's from just now. {}: not found."""
+    if not SESSION_ID_RE.match(sid):
+        return {}
+    for wait in (0.1,) * 20 + (0,):
+        for p in (acct.claude / "projects").glob(f"*/{sid}.jsonl"):
+            try:
+                with open(p, "rb") as f:
+                    f.seek(max(0, os.path.getsize(p) - 256 * 1024))
+                    lines = f.read().split(b"\n")
+            except OSError:
+                continue
+            for line in reversed(lines):
+                if b'"isApiErrorMessage":true' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                    if d.get("uuid") == uid or (not wait and time.time() - (parse_iso(d.get("timestamp")) or 0) < 20):
+                        said = d["message"]["content"]
+                        text = said if isinstance(said, str) else " ".join(b.get("text", "") for b in said)
+                        return {"error": d.get("error"), "status": d.get("apiErrorStatus"), "text": text[:300]}
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue   # (the first line read is cut)
+        time.sleep(wait)
+    return {}
+
+
 LIMIT_PROMPT = "The usage limit that stopped you is out of the way now. Carry on where you left off."
 RESCUE_PROMPT = ("This session's Claude sign-in ended in the middle of that, and cca has put it right. "
                  "Carry on where you left off.")
@@ -1975,9 +2003,10 @@ def cmd_keep(args):
     the mod's timer: start those if need be, and say what this session's account runs on. `--rescue`, from the
     mod when a turn failed on its sign-in. `--seat`, from the mod when the session's seat is gone: main has put
     it back by now. `--opened ID`, with `--session`: a conversation just opened there. `--ending`, from the mod when
-    someone types: the accounts that stop soon. `--mod`, from exec_claude: whether this Claude Code loads the mod."""
+    someone types: the accounts that stop soon. `--failed ID`, from the mod too: why a turn has just failed. `--mod`,
+    from exec_claude: whether this Claude Code loads the mod."""
     pos, opt = take_flags(args, {"--session": False, "--rescue": False, "--seat": False, "--opened": True,
-                                 "--ending": False, "--mod": False})
+                                 "--ending": False, "--mod": False, "--failed": True})
     if opt.get("--seat"):
         return 0
     if opt.get("--rescue"):
@@ -1985,6 +2014,10 @@ def cmd_keep(args):
         return 0
     if opt.get("--ending"):
         print(json.dumps(say_endings()))
+        return 0
+    if opt.get("--failed"):
+        sess = Session()
+        print(json.dumps(why_it_failed(Account(sess.account or DEFAULT), sess.id, opt["--failed"])))
         return 0
     if opt.get("--mod"):
         _carry_on_alone()
@@ -2651,6 +2684,7 @@ MOD_TS = r"""// Written by cca (Claude accounts), which rewrites it when cca cha
 // wait for it. It also has cca keep the accounts signed in while a session is
 // open (see keep and rescue below).
 import type { Register } from 'claude-code'
+import type { Kept } from '../types'
 
 const CCA = __CCA__
 const COMMANDS: { name: string; description: string; argumentHint?: string }[] = __COMMANDS__
@@ -2716,7 +2750,7 @@ async function offerAgain($: any): Promise<void> {
 }
 
 // Account names for the typeahead, with their limits; cca refreshes them.
-type Name = { name: string; description: string }
+type Name = { name: string; description: string; needs?: boolean } // needs a sign-in before it can be used
 let names: Name[] = []
 let current = ''
 let fetched = 0
@@ -2756,7 +2790,6 @@ let onToken: boolean | undefined
 let tell = ''
 let looked: Promise<boolean> | undefined
 let due = false // an account stops soon, and no session has said so yet
-let opens = 0
 let moved = ''
 // The account this conversation last got an answer on, when it has moved since, and the turn it moved in
 let cameFrom = ''
@@ -2766,16 +2799,20 @@ type Look = {
   due?: boolean
 }
 
+// (cca quotes a name so that a / command's answer shows it in bold; here it reads better without)
+const plainly = (text: string) => text.replace(/'([\w.-]+)''s\b/g, "$1's")
+
 // `opened`: the id of a conversation that has just been opened here, perhaps one from another account.
+// `again`: it was here before, and only this mod started over.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function keep($: any, opened = ''): Promise<boolean> {
+async function keep($: any, opened = '', again = false): Promise<boolean> {
   try {
     const look = [CCA, 'keep', '--session', ...(opened ? ['--opened', opened] : [])]
     const r = await $.process.run(look, { env: await $.process.hookEnv(), timeoutMs: 90000 })
     const d = JSON.parse(r.stdout.trim()) as Look
-    if (d.account === account && onToken === false && d.token && d.note) $.ui.log(d.note)
-    if (d.news) $.ui.log(d.news)
-    if (d.moved && d.moved !== moved) $.ui.log(d.moved)
+    if (d.account === account && onToken === false && d.token && d.note) $.ui.log(plainly(d.note))
+    if (d.news) $.ui.log(plainly(d.news))
+    if (d.moved && d.moved !== moved && !again) $.ui.log(plainly(d.moved))
     if (opened) {
       moved = d.moved ?? ''
       cameFrom = d.was ?? ''
@@ -2798,7 +2835,7 @@ async function sayDue($: any): Promise<void> {
   try {
     const r = await $.process.run([CCA, 'keep', '--ending'], { env: await $.process.hookEnv(), timeoutMs: 20000 })
     const d = JSON.parse(r.stdout.trim()) as { note?: string }
-    if (d.note) $.ui.log(d.note)
+    if (d.note) $.ui.log(plainly(d.note))
   } catch {
     // at the next look
   }
@@ -2863,14 +2900,112 @@ let rescued = 0
 // not when something was sent meanwhile, nor over words in the prompt box, nor
 // where Claude Code still asks about the other account (cca question).
 let limited = -1
+let goOn = 0 // when a switch promised that the work goes on, until it does
+
+// The end of a turn says that it failed, and the conversation's file why. (classic.StopFailure
+// says both, but a Team or Enterprise organisation keeps those events from a person's mods.)
+type Why = { error?: string; status?: number; text?: string }
+let failed = -1 // the turn, until cca has seen to it
+let failedAt = 0
+let reason: Promise<Why> | undefined
+let mended: Promise<boolean> | undefined // whether cca has put the sign-in right, so the work goes on by itself
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function whyFailed($: any): Promise<Why> {
+  const at = turns
+  try {
+    const last = (await $.session.messages({ last: 1 })).at(-1)
+    const look = [CCA, 'keep', '--failed', last?.uuid ?? 'unknown']
+    const r = await $.process.run(look, { env: await $.process.hookEnv(), timeoutMs: 20000 })
+    const why = JSON.parse(r.stdout.trim()) as Why
+    if (why.error === 'rate_limit' && at === turns) {
+      limited = at
+      void remember($)
+    }
+    return why
+  } catch {
+    return {} // Claude Code has said what's wrong
+  }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function mend($: any, why: Why): Promise<boolean> {
+  if (why.error !== 'authentication_failed') return false
+  // Anthropic can refuse a conversation from another organisation (403). The sign-in is fine then.
+  const here = why.status === 403 && !/token/i.test(why.text ?? '') ? await seatedOn($) : ''
+  if (here) await Promise.race([looked, $.clock.sleep(5000)])
+  if (!here || !cameFrom || cameFrom === here) return rescue($)
+  $.ui.log(`Anthropic won't go on with this conversation on '${here}'. Nothing is lost: /account-switch ${cameFrom} ` +
+    `takes it back, and /account-switch alone lists your other accounts.`)
+  return false
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function seeTo($: any): void {
+  reason = whyFailed($)
+  mended = reason.then(why => mend($, why))
+  void mended.then(() => {
+    failed = -1
+    void remember($)
+  })
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function stopped($: any): Promise<boolean> {
-  if (!interactive || limited !== turns || running || (await asksFirst($))) return false
+  if (!interactive || running) return false
+  await reason
+  if (limited !== turns || (await asksFirst($))) return false
   try {
     return !(await $.prompt.read()).text.trim()
   } catch {
     return false
+  }
+}
+
+// Claude Code starts every mod over in the middle of a session now and then: when cca is updated, or
+// when the session moves to an account of a Team or Enterprise organisation. What was going on then
+// ends (a message on its way, too), and its module starts empty. This outlives that.
+let restored: Promise<boolean> | undefined
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function recall($: any): Promise<Partial<Kept> | undefined> {
+  try {
+    return (await $.state.get({ plugin: 'cca', key: 'kept' })).value
+  } catch {
+    return undefined // a Claude Code without it
+  }
+}
+
+// (true: this is such a restart)
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function restore($: any): Promise<boolean> {
+  return (restored ??= (async () => {
+    const kept = await recall($)
+    turns = kept?.turns ?? turns
+    running = kept?.running ?? running
+    limited = kept?.limited ?? limited
+    failed = kept?.failed ?? failed
+    goOn = kept?.goOn ?? goOn
+    rescued = kept?.rescued ?? rescued
+    try {
+      const status = (await $.session.info()).state?.status
+      if (!kept) running = status === 'busy' // (the copy before this one kept nothing)
+      else if (running && status === 'idle') {
+        running = false
+        failed = turns // perhaps: that turn ended while no copy of this mod was there to hear how
+      }
+    } catch {}
+    return kept !== undefined
+  })())
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function remember($: any): Promise<void> {
+  try {
+    const kept: Kept = { turns, running, limited, failed, goOn, rescued }
+    await $.state.set({ plugin: 'cca', key: 'kept' }, kept)
+  } catch {
+    // recall() finds nothing, then
   }
 }
 
@@ -2897,44 +3032,51 @@ async function asksFirst($: any): Promise<boolean> {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function rescue($: any): Promise<void> {
+async function rescue($: any): Promise<boolean> {
   const at = turns
   try {
     const r = await $.process.run([CCA, 'keep', '--rescue'], { env: await $.process.hookEnv(), timeoutMs: 180000 })
     const d = JSON.parse(r.stdout.trim()) as { note?: string; again?: string }
-    if (d.note) $.ui.log(d.note)
-    if (!d.again) return
+    if (d.note) $.ui.log(plainly(d.note))
+    if (!d.again) return false
     if (d.note) onToken = true
-    if (turns !== at || Date.now() - rescued < 600000) return
+    if (turns !== at || Date.now() - rescued < 600000) return false
     rescued = Date.now()
-    await $.prompt.submit({ text: d.again })
+    void remember($)
+    // (not waited for: it goes out once a /login that waits for this answer is out of the way)
+    $.prompt.submit({ text: d.again }).catch(() => undefined)
+    return true
   } catch {
-    // Claude Code has said what's wrong with the sign-in
+    return false // Claude Code has said what's wrong with the sign-in
   }
 }
 
 const SOON = 'Your accounts are shown as soon as this step is done.'
 const plain = (text: string) => (text.split('\n')[0] ?? '').replace(/[*`✅]/g, '').trim()
 
+// Whichever copy of this mod is there after the switch sends the message, and only one does.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function goOnThere($: any): Promise<void> {
   try {
     await $.clock.sleep(200) // the command's own words first
+    if ((await recall($))?.goOn === 0) return // the turn has started, and the copy before this one heard it
     if (await stopped($)) await $.prompt.submit({ text: GO_ON })
   } catch {
-    // someone types it
+    // the copy after this one does it, or someone types it
   }
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    const again = await restore($)
+    void remember($)
     interactive = e.isInteractive
     if (interactive) {
       let id = ''
       try {
         id = await $.session.id()
       } catch {}
-      looked = keep($, id)
+      looked = keep($, id, again)
       $.clock.every(LOOK_EVERY, () => {
         void keep($)
         void offer($)
@@ -2943,13 +3085,19 @@ export const register: Register = on => {
     if (await asksFirst($)) WAITS.add('account-switch')
     if (!(await offer($))) void offerAgain($)
     void refresh($)
+    if (again && interactive && failed === turns) seeTo($)
+    if (again && Date.now() - goOn < 15000) void goOnThere($)
     return next(e)
   })
 
   // Another conversation opened in this session with /resume (session.start did it for the first one)
-  on('classic.SessionStart', async ($, e, next) => {
+  // (or /clear or a rewind changed the one here: then there's no work left to go on with)
+  on('session.load', async ($, e, next) => {
     const res = await next(e)
-    if (opens++ && interactive && e.source === 'resume') void keep($, e.session_id)
+    if (res.skip !== undefined) return res
+    limited = -1
+    void remember($)
+    if (interactive && e.id && !e.messages) void keep($, e.id)
     return res
   })
 
@@ -2970,8 +3118,11 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      await restore($)
       turns++
       running = true
+      goOn = 0
+      void remember($)
     }
     await seated($)
     return next(e)
@@ -2979,33 +3130,30 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
+      await restore($)
       running = false
       if (e.reason === 'answer' && turns > movedIn) cameFrom = ''
+      if (e.reason === 'error' && interactive) {
+        failed = turns
+        failedAt = Date.now()
+        seeTo($)
+      }
+      void remember($)
     }
     return next(e)
   })
 
-  on('command.run', { command: 'login' }, ($, e, next) => {
-    if (interactive && account) {
+  // Claude Code opens this window by itself when a turn fails on its sign-in, and no message gets past
+  // it. So cca looks first: once it has put the sign-in right, there's nothing to sign in to.
+  on('command.run', { command: 'login' }, async ($, e, next) => {
+    const failedNow = Date.now() - failedAt < 2000
+    if (failedNow && (await Promise.race([mended, $.clock.sleep(15000)])) === true)
+      return { text: 'No need to sign in: Claude goes on by itself.', isTextDisplayOnly: true }
+    if (interactive && account && !failedNow) {
       $.ui.log(`One code can renew both, this sign-in and the 1-year token: /account-login ${account} does that.`)
-      void watch($)
     }
+    if (interactive && account) void watch($)
     return next(e)
-  })
-
-  on('classic.StopFailure', async ($, e, next) => {
-    const res = await next(e)
-    if (interactive && e.error === 'authentication_failed') {
-      // Anthropic can refuse a conversation from another organisation (403). The sign-in is fine then.
-      const said = e.last_assistant_message ?? ''
-      const here = e.agent_id === undefined && /\b403\b/.test(said) && !/token/i.test(said) ? await seatedOn($) : ''
-      if (here && cameFrom && cameFrom !== here) {
-        $.ui.log(`Anthropic won't go on with this conversation on '${here}'. Nothing is lost: /account-switch ${cameFrom} ` +
-          `takes it back, and /account-switch alone lists your other accounts.`)
-      } else void rescue($)
-    }
-    if (e.error === 'rate_limit' && e.agent_id === undefined) limited = turns
-    return res
   })
 
   on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
@@ -3023,6 +3171,7 @@ export const register: Register = on => {
     if (!fetched || Date.now() - fetched > 30000) void refresh($)
     const cmd = m[1]
     const pool = names.filter(n => !(cmd === 'account-switch' && n.name === current))
+    if (cmd === 'account-login') pool.sort((a, b) => Number(b.needs ?? false) - Number(a.needs ?? false))
     const extra = TAKES_NAME[cmd].map(x => ({ name: x, description: 'turn it off' }))
     let rows: { text: string; label: string; description: string }[]
     if (!m[2]) {
@@ -3039,15 +3188,16 @@ export const register: Register = on => {
   for (const c of COMMANDS) {
     on('command.run', { command: c.name }, async ($, e, next) => {
       if (!ours.has(c.name)) return next(e)
+      await restore($)
       const switches = c.name === 'account-switch'
       const was = switches ? await seatedOn($) : ''
       const cwd = await $.session.root()
-      let goOn = false
+      let onward = false
       let busy = false
       const cca = async (argv: string[]) => {
-        goOn = switches && (await stopped($))
-        busy = !goOn && (await working($))
-        const now = { ...(busy ? { CCA_BUSY: '1' } : {}), ...(goOn ? { CCA_LIMITED: '1' } : {}) }
+        onward = switches && (await stopped($))
+        busy = !onward && (await working($))
+        const now = { ...(busy ? { CCA_BUSY: '1' } : {}), ...(onward ? { CCA_LIMITED: '1' } : {}) }
         const env = { ...(await $.process.hookEnv()), CCA_ASK: '1', ...now }
         return $.process.run([CCA, ...argv], { env, cwd, timeoutMs: 60000 })
       }
@@ -3072,7 +3222,11 @@ export const register: Register = on => {
         cameFrom ||= was
         movedIn = turns
       }
-      if (goOn && here && here !== was) void goOnThere($)
+      if (onward && here && here !== was) {
+        goOn = Date.now()
+        await remember($) // Claude Code may start this mod over as soon as the command is done
+        void goOnThere($)
+      }
       // While Claude works, this text is shown only once its current step is done
       if (running) {
         const moved = here && here !== was ? `On '${here}' now. Claude goes on working.` : ''
@@ -3085,13 +3239,27 @@ export const register: Register = on => {
 """
 
 
+# What the mod keeps in the session itself ($.state), as Claude Code wants it declared
+MOD_TYPES = """// Written by cca (Claude accounts), which rewrites it when cca changes: edits here are lost.
+export type Kept = { turns: number; running: boolean; limited: number; failed: number; goOn: number; rescued: number }
+
+declare module 'claude-code' {
+  interface PluginState {
+    cca: { kept: Kept }
+  }
+}
+"""
+
+
 def mod_files():
     commands = [{"name": n, "description": d, **({"argumentHint": h} if h else {})} for n, d, h in SLASH_COMMANDS]
     ts = (MOD_TS.replace("__CCA__", json.dumps(os.path.realpath(__file__)))
           .replace("__COMMANDS__", json.dumps(commands, indent=2)).replace("__GO_ON__", json.dumps(LIMIT_PROMPT)))
     manifest = {"name": "cca", "version": VERSION,
-                "description": "The /accounts and /account-* commands of cca (Claude accounts)"}
-    return {".claude-plugin/plugin.json": json.dumps(manifest, indent=2) + "\n",
+                "description": "The /accounts and /account-* commands of cca (Claude accounts)",
+                "types": "./types/index.d.ts"}
+    return {"types/index.d.ts": MOD_TYPES,
+            ".claude-plugin/plugin.json": json.dumps(manifest, indent=2) + "\n",
             "hooks/hooks.json": '{ "modules": ["./register.ts"] }\n',
             "hooks/register.ts": ts}
 
@@ -5320,7 +5488,9 @@ def switch_in_place(sess, name):
         else:
             why = "it started before you turned off Claude Code's question about another account, and would still ask"
     if why:
-        say(dim(f"(This session reopens instead of switching in place: {why}.)"))
+        sess.reopens = why
+        if os.environ.get("CCA_BUSY") != "1":   # then it stays as it is, and handoff() says so
+            say(dim(f"(This session reopens instead of switching in place: {why}.)"))
         return None
     turn_seat(sess.seat, acct)
     good(f"This session runs on '{acct.name}' now ({usage_text(plan_usage(acct))})."
@@ -5353,6 +5523,7 @@ class Session:
     def __init__(self, env=None):
         env = os.environ if env is None else env
         self.id = env.get("CLAUDE_CODE_SESSION_ID") or ""
+        self.reopens = ""   # why it can't switch in place, once switch_in_place() has looked
         self.pid = int(env["CLAUDE_PID"]) if (env.get("CLAUDE_PID") or "").isdigit() else None
         self.shell = int(env["CCA_SHELL"]) if (env.get("CCA_SHELL") or "").isdigit() else None
         cfg = env.get("CLAUDE_CONFIG_DIR")
@@ -5451,9 +5622,12 @@ def handoff(action, name=None, confirmed=False, email=None, prompt=None, wait=0,
     if action == "login" and name == DEFAULT:
         die("Your default account signs in with /login.")
     if os.environ.get("CCA_BUSY") == "1":   # the mod: Claude is working, and closing the session would cut it off
-        needs = name and name != DEFAULT and not standing(login_info(Account(name)), token_info(Account(name)))
-        say("Claude is still working, so nothing changed. " + (f"'{name}' needs a sign-in first, and that" if needs else "That")
-            + " closes the session and opens it again. Do it when Claude is done, or press Esc first.")
+        needs = name and not standing(login_info(Account(name)), token_info(Account(name)))
+        what = (f"'{shown(name)}' needs a sign-in first, and that" if needs else f"Going to '{shown(name)}'" if name
+                else "The full list opens in your terminal, which")
+        because = f" ({sess.reopens})" if sess.reopens else ""
+        say(f"Claude is still working, so nothing changed. {what} closes the session and opens it again{because}. Do it "
+            "when Claude is done, or press Esc first.")
         return 1
     shell = sess.waiting_shell()
     if not shell:
@@ -5948,7 +6122,10 @@ def slash_complete(sess):
         r = usage_rank(u)
         dot = "⚪" if r < 0 else _dot(r)
         state, _ = account_state(Account(n))
-        rows.append({"name": shown(n), "description": f"{dot} {usage_text(u)} · {state}"})
+        needs = standing(login_info(Account(n)), token_info(Account(n))) is None
+        rows.append((needs, -r, {"name": shown(n), "description": f"{dot} {usage_text(u)} · {state}", "needs": needs}))
+    # as in the list: the most left first, and those that need a sign-in last
+    rows = [row for _needs, _rank, row in sorted(rows, key=lambda x: x[:2])]
     print(json.dumps({"current": shown(sess.account) if sess.account else "", "names": rows}))
     return 0
 

@@ -7,7 +7,7 @@ from one account to another without logging out.**
 ![Python 3.9+, standard library only](https://img.shields.io/badge/python-3.9%2B%20stdlib-informational)
 ![Linux · macOS · Windows](https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey)
 [![tests](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml/badge.svg)](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml)
-![Tests: 211](https://img.shields.io/badge/tests-211%20passing-brightgreen)
+![Tests: 212](https://img.shields.io/badge/tests-212%20passing-brightgreen)
 
 ![/account-switch moves a running conversation from acme to globex: same history, other account](docs/img/switch.webp)
 
@@ -205,7 +205,8 @@ matching accounts with their limits:
 
 - **Suggestions as you type:** after `/account-switch ` (and map, global,
   use, login), the typeahead lists your accounts with their limits and
-  sign-in. Type a letter or two to narrow it.
+  sign-in, the most limit left first and the ones that need a sign-in last. Type
+  a letter or two to narrow it.
 - **Arrow keys:** give no name and Claude asks with an arrow-key list. More
   than four accounts go in pages, with "More accounts…" at the bottom.
 - **A wrong name** (`/account-switch ambx`) asks "There's no account called
@@ -324,10 +325,11 @@ first and the ones that need a sign-in last:
    2. default · 5h 9% · week 60% left · signed in · 20 days left
 ```
 
-With more than four other accounts, it lists the three with the most limit
-left, plus "All accounts, in the terminal". That opens the full picker above,
-with every account's details: Enter carries the conversation on there, `l`
-renews a sign-in first, and `q` goes back to the conversation where it was.
+With more than four other accounts, it shows three at a time, and "More
+accounts…" goes on to the next ones. When there's only one to show, "All accounts,
+in the terminal" stands below it: that opens the full picker above, with every
+account's details. Enter carries the conversation on there, `l` renews a sign-in
+first, and `q` goes back to the conversation where it was.
 An account whose sign-in has ended offers to sign in on the spot either way.
 
 Good to know:
@@ -484,7 +486,7 @@ Windows below):
 - **Nothing is replaced on faith.** cca first has Claude Code answer one word on
   the token. If Anthropic doesn't take it, the sign-in stays and cca says so.
 - **If a sign-in ends early, while Claude works,** that session has cca put the
-  token in and carries on by itself.
+  token in and carries on by itself, before Claude Code asks for a sign-in.
 - **One code renews both.** Whenever you have a code from the owner, `cca login
   acme` (or `/account-login` inside Claude) signs in for the month and then makes a
   new token in the old one's place: one click on Authorize, no other code. So
@@ -503,7 +505,8 @@ What to know before you make one:
   keep one account whose codes reach you on a normal sign-in and start that work
   there (`claude @me`). Claude Code decides about Chrome when a session starts, so
   a conversation from a token account gets it with `/exit` and `claude @me -c`, not
-  with `/account-switch`. Ask for Chrome on a token, and Claude tells you this.
+  with `/account-switch`. Ask for Chrome on a token, and Claude tells you this
+  (except on a Team or Enterprise account, where cca can't let Claude know).
 - **Your own Chrome works on a token too, another way.** Install Microsoft's
   [playwright-cli](https://github.com/microsoft/playwright-cli) with its skill, and
   its [extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)
@@ -654,9 +657,24 @@ are what cca relies on:
     (whose account, which plan).
   - `claude -p … --output-format stream-json` prints the limits
     (`rate_limit_event`) and a `result` with `is_error` and `api_error_status`.
-  - A turn that fails on its sign-in reaches the mod as `classic.StopFailure`
-    with `authentication_failed`, and `$.prompt.submit` carries the session on.
-    `prompt.compose` lets it tell Claude what a token can't do.
+  - A turn that fails reaches the mod as `turn.complete` with the reason `error`.
+    The conversation's file says why, a moment later: a line with
+    `isApiErrorMessage`, `error` (`authentication_failed`) and `apiErrorStatus`,
+    under the id `$.session.messages` gives. `$.prompt.submit` carries the session
+    on. (`classic.StopFailure` would say it all, but see the next point.)
+  - In a Team or Enterprise organisation, Claude Code's own plugin
+    `cc-plugin-sec-default` keeps some events from the mods a person installs:
+    all of `classic.*`, and `prompt.compose`, which lets cca tell Claude what a
+    token can't do. cca leaves it at that, so Claude isn't told there.
+  - Claude Code starts a session's mods over when their files change (cca was
+    updated, say) and when the session moves from a personal account to one of a
+    Team or Enterprise organisation: at once when idle, else at the end of the
+    turn. A message a mod has queued is lost then, and the end of that turn can go
+    unheard. What cca's mod has to know afterwards is in `$.state`, declared in its
+    `types/index.d.ts`.
+  - When a sign-in can't be renewed, Claude Code opens its sign-in window by itself
+    right after that turn, and messages wait behind it. It gets there as `/login`,
+    so the mod's `command.run` hook holds it until cca has tried the token.
   - cca asks each new version once, with `claude auth status`, whether it still
     takes a saved token. If it doesn't, sessions get theirs the documented way,
     through `CLAUDE_CODE_OAUTH_TOKEN` (`cca acme --token` does that at any time).
@@ -674,8 +692,8 @@ are what cca relies on:
   - A request on the new account that refers to the old account's side of the
     conversation gets a 404 (`thread_not_found`), and Claude Code sends it again
     in full by itself.
-  - A turn that a limit stops reaches the mod as `classic.StopFailure` with
-    `rate_limit`, and `turn.start` and `turn.complete` say whether Claude works.
+  - A turn that a limit stops is one that failed (above), with `rate_limit`, and
+    `turn.start` and `turn.complete` say whether Claude works.
   - The mod's `prompt.submit` and `turn.start` hooks run before Claude Code
     reads the sign-in, so a seat put back there is in time.
   - After a switch, Claude Code runs the status line again with the next reply.
@@ -705,7 +723,7 @@ are what cca relies on:
 python3 -m unittest discover -s tests -v
 ```
 
-211 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
+212 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
 browsers, in a throwaway home folder. They don't use the network or touch your
 real setup.
 

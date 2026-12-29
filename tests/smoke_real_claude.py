@@ -83,7 +83,8 @@ for f in binp.iterdir():
 ENV = {"HOME": str(home), "PATH": f"{binp}:{os.path.dirname(CLAUDE)}:/usr/bin:/bin", "TERM": "xterm-256color",
        "LANG": "C.UTF-8", "STUB_LOG": str(stub_log), "CCA_CHROME": "google-chrome",
        "DISABLE_AUTOUPDATER": "1", "NO_COLOR": "1", "CCA_CLAUDE_BIN": CLAUDE,
-       "CCA_OFFLINE": "1"}   # the made-up tokens below aren't asked about, except in step 4
+       "CCA_OFFLINE": "1",   # the made-up tokens below aren't asked about, except in step 4
+       "CCA_HIDDEN": "0"}    # your own open sessions, when this runs in a group that can't look into them
 
 
 def cca(*args, timeout=120, **env):
