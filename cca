@@ -1710,15 +1710,36 @@ def on_token_note(acct, what):
             f"{TOKEN_LACKS} are off until someone signs in again: /account-login {acct.name}")
 
 
+def browser_for_claude():
+    """How a session on a 1-year token gets to the user's own Chrome: in the profile that has the extension,
+    when there's one. Profiles go by their folder's name, since the name Chrome shows may be another client's."""
+    if not shutil.which(BROWSER_CLI):
+        return ""
+    have, flag, which = browser_profiles(), "", ""
+    if not have:
+        which = ("If it says the Playwright Extension is missing, give the user the link it prints (the store has "
+                 "others with similar names). It joins their Default profile; for another, add "
+                 "--profile-dir-name=\"Profile 1\" (its folder's name, at chrome://version). ")
+    elif have == ["Default"]:
+        pass
+    elif len(have) == 1:
+        flag = f' --profile-dir-name="{have[0]}"'
+        which = "That's the Chrome profile with the extension it needs. "
+    else:
+        flag = ' --profile-dir-name="<folder>"'
+        which = (f"The extension it needs is in {len(have)} Chrome profiles: {', '.join(have)}. Ask the user which one, "
+                 "unless they said (each shows its folder's name at chrome://version, as Profile Path). ")
+    return ("For work in the user's own Chrome, on sites they're signed in to, use `playwright-cli` instead (see its "
+            f"skill): `playwright-cli attach --extension=chrome{flag}`, and the user clicks Allow in Chrome within a "
+            f"minute and a half. {which}When you're done, `playwright-cli detach --close-tabs`; without --close-tabs if "
+            "the user picked one of their own tabs for it, or still needs one. Don't run `playwright-cli list --all`: it "
+            "shows all their profiles. ")
+
+
 def on_token_for_claude(acct):
     """What Claude is told in a session on a 1-year token. Asked for the browser there, it would otherwise send
     the person to /chrome, which can't help. No other account is named: this one's owner may read along."""
-    browser = ("For work in the user's own Chrome, on sites they're signed in to, use `playwright-cli` instead (see "
-               "its skill): `playwright-cli attach --extension=chrome`, the user clicks Allow in Chrome, and "
-               "`playwright-cli detach` when you're done. If it says the Playwright Extension is missing, give the "
-               "user the link it prints. It joins their Default profile; for another, add "
-               "--profile-dir-name=\"Profile 1\" (its folder's name, at chrome://version). Don't run "
-               "`playwright-cli list --all`: it shows all their profiles. " if shutil.which(BROWSER_CLI) else "")
+    browser = browser_for_claude()
     return (f"This session's Claude account runs on a 1-year token, which can't use {TOKEN_LACKS.replace(' and ', ' or ')}. "
             f"`claude --chrome` and `/chrome` don't change that. {browser}If the user asks for something that needs one "
             "of these" + (" all the same" if browser else "") + ", say so in a sentence and give both ways, in this order: "
@@ -1940,6 +1961,26 @@ def scrubbed(env, names):
 # Microsoft's browser tool for agents (npm: @playwright/cli). Through its extension it works in the person's own
 # Chrome, on sites they're signed in to, and it needs no claude.ai sign-in, which Claude in Chrome does.
 BROWSER_CLI = "playwright-cli"
+BROWSER_EXTENSION = "mmlmfjhmonkocbjadbfplnigmagldckm"   # Microsoft's "Playwright Extension"
+
+
+def browser_profiles():
+    """The Chrome profiles that extension is in, by folder name ("Default", "Profile 1"). Chrome's own folder is
+    looked up the way playwright-cli does."""
+    env = os.environ.get
+    if IS_WIN:
+        base = Path(env("LOCALAPPDATA") or HOME / "AppData" / "Local") / "Google" / "Chrome" / "User Data"
+    elif IS_MAC:
+        base = HOME / "Library" / "Application Support" / "Google" / "Chrome"
+    else:
+        base = Path(env("CHROME_USER_DATA_DIR") or
+                    Path(env("CHROME_CONFIG_HOME") or env("XDG_CONFIG_HOME") or HOME / ".config") / "google-chrome")
+    try:
+        found = [d.name for d in base.iterdir() if re.fullmatch(r"Default|Profile [0-9]+", d.name)
+                 and (d / "Extensions" / BROWSER_EXTENSION).is_dir()]
+    except OSError:
+        return []
+    return sorted(found, key=lambda n: (n != "Default", len(n), n))
 
 
 def with_session_extras(env):
@@ -1961,6 +2002,9 @@ def with_session_extras(env):
         if re.fullmatch(r"(claude-\d+)?", env.get("PLAYWRIGHT_CLI_SESSION") or ""):
             env["PLAYWRIGHT_CLI_SESSION"] = f"claude-{os.getpid()}"
         env.setdefault("PLAYWRIGHT_MCP_IDLE_TIMEOUT", str(30 * 60 * 1000))
+        # Time to click Allow in Chrome. The tool's own 30 seconds are short for someone who has to find the
+        # window first; more than this, and Claude's 2 minutes for a command would end before it does.
+        env.setdefault("PLAYWRIGHT_MCP_CDP_TIMEOUT", str(100 * 1000))
     return env
 
 

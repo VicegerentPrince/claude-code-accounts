@@ -7,7 +7,7 @@ from one account to another without logging out.**
 ![Python 3.9+, standard library only](https://img.shields.io/badge/python-3.9%2B%20stdlib-informational)
 ![Linux · macOS · Windows](https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey)
 [![tests](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml/badge.svg)](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml)
-![Tests: 194](https://img.shields.io/badge/tests-194%20passing-brightgreen)
+![Tests: 196](https://img.shields.io/badge/tests-196%20passing-brightgreen)
 
 ![/account-switch moves a running conversation from acme to globex: same history, other account](docs/img/switch.webp)
 
@@ -472,11 +472,13 @@ What to know before you make one:
 - **Your own Chrome works on a token too, another way.** Install Microsoft's
   [playwright-cli](https://github.com/microsoft/playwright-cli) with its skill, and
   its [extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)
-  in the Chrome profile Claude should use. It needs no claude.ai sign-in. When it's
-  installed, cca tells Claude to use it in sessions on a token (you click Allow in
-  Chrome), and gives each session a connection of its own that ends after half an
-  hour without a command. Allowing one lets that session read the whole browser
-  profile, so allow only what you'd do yourself.
+  in the Chrome profile Claude should use (Microsoft's: the store has others with
+  similar names). It needs no claude.ai sign-in. When it's installed, cca tells
+  Claude to use it in sessions on a token, in the profile that has the extension:
+  you click Allow in Chrome within a minute and a half. Each session gets a
+  connection of its own that ends after half an hour without a command. Allowing one
+  lets that session read the whole browser profile, so allow only what you'd do
+  yourself.
 - The rest stays. Side by side on Claude Code 2.1.358, a token session had the
   same model, plan, limits, plugins, agents and advisor as a normal one, and voice
   dictation works.
@@ -649,7 +651,7 @@ are what cca relies on:
 python3 -m unittest discover -s tests -v
 ```
 
-194 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
+196 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
 browsers, in a throwaway home folder. They don't use the network or touch your
 real setup.
 

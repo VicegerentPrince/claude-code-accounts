@@ -1711,9 +1711,49 @@ class TakeoverTests(unittest.TestCase):
         s = self.sb.records("session")[-1]
         self.assertEqual(s["env"]["PLAYWRIGHT_CLI_SESSION"], f"claude-{s['pid']}")
         self.assertEqual(s["env"]["PLAYWRIGHT_MCP_IDLE_TIMEOUT"], "1800000")
-        self.run_("acme", PLAYWRIGHT_CLI_SESSION="mine", PLAYWRIGHT_MCP_IDLE_TIMEOUT="0")   # yours win
+        self.assertEqual(s["env"]["PLAYWRIGHT_MCP_CDP_TIMEOUT"], "100000")   # time to click Allow
+        self.run_("acme", PLAYWRIGHT_CLI_SESSION="mine", PLAYWRIGHT_MCP_IDLE_TIMEOUT="0",
+                  PLAYWRIGHT_MCP_CDP_TIMEOUT="5")   # yours win
         s = self.sb.records("session")[-1]["env"]
-        self.assertEqual((s["PLAYWRIGHT_CLI_SESSION"], s["PLAYWRIGHT_MCP_IDLE_TIMEOUT"]), ("mine", "0"))
+        self.assertEqual((s["PLAYWRIGHT_CLI_SESSION"], s["PLAYWRIGHT_MCP_IDLE_TIMEOUT"], s["PLAYWRIGHT_MCP_CDP_TIMEOUT"]),
+                         ("mine", "0", "5"))
+
+    def test_a_token_session_is_sent_to_the_chrome_profile_with_the_extension(self):
+        self.account(days=0)
+        self.run_("acme")
+        tool = self.sb.bin / "playwright-cli"
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o755)
+        chrome = self.sb.home / ".config" / "google-chrome"
+
+        def add(profile, extension="mmlmfjhmonkocbjadbfplnigmagldckm"):
+            (chrome / profile / "Extensions" / extension / "0.7.0_0").mkdir(parents=True)
+
+        def told():
+            return self.keep("--session")["tell"]
+        add("Default", "jambeljnbnfbkcpnoiaedcabbgmnnlcd")   # another extension, with a similar name
+        add("Guest Profile")                                 # not one playwright-cli can join
+        self.assertIn("`playwright-cli attach --extension=chrome`", told())
+        self.assertIn("Playwright Extension is missing", told())
+        (chrome / "Local State").write_text(json.dumps({"profile": {"info_cache": {
+            "Default": {"name": "Jane"}, "Profile 3": {"name": "Globex", "user_name": "jane@globex.test"}}}}))
+        add("Profile 3")
+        one = told()
+        self.assertIn('`playwright-cli attach --extension=chrome --profile-dir-name="Profile 3"`', one)
+        self.assertNotIn("missing", one)
+        self.assertNotIn("Default", one)
+        self.assertIn("`playwright-cli detach --close-tabs`", one)
+        add("Profile 12")
+        two = told()                                         # it can't know which: Claude asks
+        self.assertIn('--profile-dir-name="<folder>"`', two)
+        self.assertIn("in 2 Chrome profiles: Profile 3, Profile 12. Ask the user which one", two)
+        for text in (one, two):                              # whose profiles they are stays out of it
+            self.assertNotRegex(text, "(?i)jane|globex")
+        shutil.rmtree(chrome)
+        add("Default")
+        self.assertIn("`playwright-cli attach --extension=chrome`", told())
+        self.assertNotIn("missing", told())
+        self.assertNotIn("--profile-dir-name", told())
 
     def test_everything_says_it_runs_on_the_token(self):
         self.account()

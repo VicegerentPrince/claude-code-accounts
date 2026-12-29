@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 CCA = ROOT / "cca"
@@ -254,6 +255,20 @@ class PlatformTests(unittest.TestCase):
             pass
         with self.m.locked(self.root / "x.lock"):
             pass
+
+    def test_chrome_profiles_with_the_extension_are_found_where_chrome_keeps_them(self):
+        ext = "mmlmfjhmonkocbjadbfplnigmagldckm"
+        for win, mac, path in ((False, False, ".config/google-chrome"), (True, False, "AppData/Local/Google/Chrome/User Data"),
+                               (False, True, "Library/Application Support/Google/Chrome")):
+            self.m.HOME = self.root / path.split("/")[0].strip(".")
+            self.m.IS_WIN, self.m.IS_MAC = win, mac
+            with mock.patch.dict(os.environ):
+                for k in ("LOCALAPPDATA", "CHROME_USER_DATA_DIR", "CHROME_CONFIG_HOME", "XDG_CONFIG_HOME"):
+                    os.environ.pop(k, None)
+                self.assertEqual(self.m.browser_profiles(), [])   # no Chrome at all
+                for d in ("Profile 10", "Profile 2", "Default", "System Profile"):
+                    (self.m.HOME / path / d / "Extensions" / ext).mkdir(parents=True)
+                self.assertEqual(self.m.browser_profiles(), ["Default", "Profile 2", "Profile 10"])
 
     def test_dates(self):
         self.assertRegex(self.m.short_date(time.time()), r"^[A-Z][a-z]{2} \d{1,2}$")
