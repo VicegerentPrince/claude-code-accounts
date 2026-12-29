@@ -1,14 +1,17 @@
 """Check cca against the REAL Claude Code, in a throwaway home with no
 credentials. Run it after a Claude Code upgrade:
 
-    python3 tests/smoke_real_claude.py
+    python3 tests/smoke_real_claude.py [setup | mod | files]
+
+Three parts, side by side, about a minute (name one to run it alone). `setup`:
+signing in, tokens, seats. `mod`: the / commands in a terminal, /accounts and
+/account-switch. `files`: the same switch through the command files, with a
+Claude Code that refuses the mod.
 
 It never reads ~/.claude/.credentials.json. It copies your plugins folder
 into the throwaway home, uses stub browsers (nothing opens), makes one request
 with a made-up token (expected to fail with 401), and deletes everything when
-done. Step 8 drives the / commands in a terminal: /accounts, then
-/account-switch with the mod and again through the command files. About two
-minutes."""
+done."""
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -27,6 +30,26 @@ import time
 from pathlib import Path
 
 import tempfile
+
+PARTS = ("setup", "mod", "files")
+if len(sys.argv) < 2:
+    runs = []
+    for part in PARTS:
+        out = tempfile.TemporaryFile("w+", encoding="utf-8")
+        runs.append((part, out, subprocess.Popen([sys.executable, __file__, part], stdout=out, stderr=out)))
+    good = total = 0
+    for part, out, proc in runs:
+        proc.wait()
+        out.seek(0)
+        said = out.read().strip()
+        print(f"== {part}\n{said}\n", flush=True)
+        n = re.search(r"(\d+)/(\d+) passed$", said)   # (none: it stopped halfway)
+        good, total = good + int(n[1] if n else 0), total + int(n[2] if n else 1)
+    print(f"{good}/{total} passed")
+    sys.exit(0 if good == total else 1)
+PART = sys.argv[1]
+if PART not in PARTS:
+    sys.exit(f"Parts: {', '.join(PARTS)}")
 
 S = Path(tempfile.mkdtemp(prefix="cca-smoke-"))
 REAL_HOME = Path.home()
@@ -63,8 +86,8 @@ ENV = {"HOME": str(home), "PATH": f"{binp}:{os.path.dirname(CLAUDE)}:/usr/bin:/b
        "CCA_OFFLINE": "1"}   # the made-up tokens below aren't asked about, except in step 4
 
 
-def cca(*args, timeout=120):
-    return subprocess.run(["/usr/bin/python3", str(CCA), *args], env=ENV, cwd=home, capture_output=True,
+def cca(*args, timeout=120, **env):
+    return subprocess.run(["/usr/bin/python3", str(CCA), *args], env={**ENV, **env}, cwd=home, capture_output=True,
                           text=True, timeout=timeout, stdin=subprocess.DEVNULL)
 
 
@@ -204,7 +227,7 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + (f"  [{detail}]" if detail and not ok else ""))
 
 
-try:
+def setup():
     r = cca("add", "smoke", "--email", "nobody@example.invalid", "--no-login")
     check("add --no-login", r.returncode == 0, r.stderr)
     acct = home / ".claude-accounts/accounts/smoke"
@@ -345,12 +368,18 @@ try:
         finally:
             t.close()
             kill_sandbox_procs()
-        for f in default.glob("projects/*/*.jsonl"):
-            f.unlink()   # step 8 counts the conversations
-        cca("rm", "c", "--yes")  # and picks from the list by position
+        for _ in range(20):   # a session that was just killed can still count for a moment
+            r = cca("rm", "c", "--yes")
+            if r.returncode == 0:
+                break
+            time.sleep(0.5)
+        check("an account can be removed again", r.returncode == 0 and not c.exists(), r.stdout[-300:] + r.stderr[-300:])
 
-    # 8. the / commands in a terminal with cca's shell setup. default uses a made-up
-    #    API key and "b" a made-up 1-year token, so nothing reaches a model.
+
+def commands(door):
+    """The / commands in a terminal with cca's shell setup. default uses a made-up API key
+    and "b" a made-up 1-year token, so nothing reaches a model."""
+    cca("add", "smoke", "--email", "nobody@example.invalid", "--no-login")
     key = "sk-ant-api03-" + "Q" * 86 + "AA"
     (default / "settings.json").write_text("{}")  # your plugins' hooks stay out of these sessions
     if not (binp / "cca").exists():
@@ -375,67 +404,95 @@ try:
     g["projects"] = {str(S): {"hasTrustDialogAccepted": True}}  # trusted on default only, from the folder above
     (home / ".claude.json").write_text(json.dumps(g))
     r = cca("setup-shell")
-    check("setup-shell adds the / commands", r.returncode == 0 and (default / "commands/account-switch.md").exists(),
-          r.stderr[-300:])
-    r = subprocess.run([CLAUDE, "plugin", "validate", str(home / ".claude-accounts/mod")], env=ENV,
-                       capture_output=True, text=True, timeout=120)
-    check("claude plugin validate passes cca's mod", r.returncode == 0, (r.stdout + r.stderr)[-400:])
+    files = default / "commands"
+    if door == "the mod":
+        check("setup-shell sees that the mod loads, and writes no command files", r.returncode == 0
+              and "are there in every session cca starts" in r.stderr and not list(files.glob("*.md")), r.stderr[-300:])
+        r = subprocess.run([CLAUDE, "plugin", "validate", str(home / ".claude-accounts/mod")], env=ENV,
+                           capture_output=True, text=True, timeout=120)
+        check("claude plugin validate passes cca's mod", r.returncode == 0, (r.stdout + r.stderr)[-400:])
     nomod = binp / "claude-nomod"
-    nomod.write_text(f"#!/bin/sh\nunset CLAUDE_CODE_PLUGIN_DIRS\nexec {CLAUDE} \"$@\"\n")
+    nomod.write_text("#!/bin/sh\nunset CLAUDE_CODE_PLUGIN_DIRS\n[ \"$1 $2\" = 'plugin validate' ] && exit 1\n"
+                     f"exec {CLAUDE} \"$@\"\n")
     nomod.chmod(0o755)
     zsh = shutil.which("zsh")
     if not zsh:
-        check("zsh is installed (needed for step 8)", False)
-    for door, claude_bin in (("the mod", CLAUDE), ("the command files", str(nomod))):
-        env = dict(ENV, ANTHROPIC_API_KEY=key, SHELL=zsh or "/bin/sh", CCA_CLAUDE_BIN=claude_bin,
-                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
-        env.pop("NO_COLOR", None)
-        script = (f"source {home}/.claude-accounts/shell/cca.zsh\ncd {work}\nclaude\n"
-                  "print -r -- \"LOOP-DONE rc=$?\"\nsleep 1\n")
-        t = Term([zsh, "-f", "-c", script], env, str(work)) if zsh else None
-        if not t:
-            break
-        try:
-            t.settle(quiet=2.0, cap=40)
-            if door == "the mod":
-                m = t.expect(r"This\s*conversation:\s*default", since=t.type("/accounts"), timeout=30)
-                check("/accounts answers on this computer (mod)", m, t.text()[-600:])
-                t.settle(quiet=1.0, cap=10)
-            m = t.expect(r"Invalid\s*API\s*key|API\s*Error|401", since=t.type("hello from the smoke test"))
-            check(f"a prompt fails with 401 ({door})", m, t.text()[-400:])
-            t.settle(quiet=1.5, cap=15)
-            mark = t.type("/account-switch b")
-            m = t.expect(r"Claude\s*account:\s*b", since=mark)
+        check("zsh is installed (needed here)", False)
+    claude_bin = CLAUDE if door == "the mod" else str(nomod)
+    env = dict(ENV, ANTHROPIC_API_KEY=key, SHELL=zsh or "/bin/sh", CCA_CLAUDE_BIN=claude_bin,
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+    env.pop("NO_COLOR", None)
+    if door != "the mod":
+        r = cca("doctor", CCA_CLAUDE_BIN=claude_bin)
+        check("the command files come where the mod is refused", (files / "account-switch.md").exists()
+              and "doesn't load in this Claude Code" in r.stderr, r.stderr[-600:])
+    script = (f"source {home}/.claude-accounts/shell/cca.zsh\ncd {work}\nclaude\n"
+              "print -r -- \"LOOP-DONE rc=$?\"\nsleep 1\n")
+    t = Term([zsh, "-f", "-c", script], env, str(work)) if zsh else None
+    if not t:
+        return
+    try:
+        t.settle(quiet=2.0, cap=40)
+        if door == "the mod":
+            m = t.expect(r"This\s*conversation:\s*default", since=t.type("/accounts"), timeout=30)
+            check("/accounts answers on this computer (mod)", m, t.text()[-600:])
+            t.settle(quiet=1.0, cap=10)
+            # a command file of cca's that comes and goes takes the mod's command with it: it's offered again
+            files.mkdir(exist_ok=True)
+            old = files / "accounts.md"
+            old.write_text("---\ndescription: \"\U0001F4CB Your Claude accounts: limits left, sign-ins, which one this "
+                           "project uses (cca)\"\n---\nSay nothing.\n")
+            time.sleep(4)
+            old.unlink()
+            time.sleep(4)
+            m = t.expect(r"This\s*conversation:\s*default", since=t.type("/accounts"), timeout=30)
+            check("/accounts still answers after a command file came and went", m, t.text()[-600:])
+            t.settle(quiet=1.0, cap=10)
+        # (the footer after it: Claude is done, not just showing its notice about the key at the start)
+        mark = t.type("hello from the smoke test")
+        m = t.expect(r"(Invalid\s*API\s*key|API\s*Error)[\s\S]*?\?\s*for\s*shortcuts", since=mark)
+        check(f"a prompt fails with 401 ({door})", m, t.text(mark)[-400:])
+        t.settle(quiet=1.5, cap=15)
+        mark = t.type("/account-switch b")
+        m = t.expect(r"Claude\s*account:\s*b", since=mark)
+        t.settle(quiet=3.0, cap=40)
+        after = t.text(mark)
+        check(f"/account-switch b reopens the conversation as b ({door})",
+              m and "hello from the smoke test" in after, after[-900:])
+        check(f"no trust question on b: the folder's trust came along ({door})",
+              m and not re.search(r"trust", after, re.I), after[-600:])
+        if door == "the mod":
+            m = t.expect(r"This\s*conversation:\s*b", since=t.type("/accounts"), timeout=30)
+            check("/accounts sees the conversation on b", m, t.text(mark)[-600:])
+            t.settle(quiet=1.0, cap=10)
+            mark = t.type("/account-switch")
+            m = t.expect(r"Carry\s*it\s*on\s*to\s*which\s*account", since=mark, timeout=30)
+            check("/account-switch with no name asks which account", m, t.text(mark)[-600:])
+            time.sleep(1.2)
+            n = re.findall(r"(\d)\.\s*default", t.text(mark))
+            os.write(t.fd, (n[-1] if n else "1").encode())
+            m = t.expect(r"Carrying\s*the\s*conversation\s*on\s*to\s*'default'", since=mark)
+            check("picking default carries it back", m, t.text(mark)[-600:])
             t.settle(quiet=3.0, cap=40)
-            after = t.text(mark)
-            check(f"/account-switch b reopens the conversation as b ({door})",
-                  m and "hello from the smoke test" in after, after[-900:])
-            check(f"no trust question on b: the folder's trust came along ({door})",
-                  m and not re.search(r"trust", after, re.I), after[-600:])
-            if door == "the mod":
-                m = t.expect(r"This\s*conversation:\s*b", since=t.type("/accounts"), timeout=30)
-                check("/accounts sees the conversation on b", m, t.text(mark)[-600:])
-                t.settle(quiet=1.0, cap=10)
-                mark = t.type("/account-switch")
-                m = t.expect(r"Carry\s*it\s*on\s*to\s*which\s*account", since=mark, timeout=30)
-                check("/account-switch with no name asks which account", m, t.text(mark)[-600:])
-                time.sleep(0.6)
-                os.write(t.fd, b"\r")  # the first choice: default
-                m = t.expect(r"Carrying\s*the\s*conversation\s*on\s*to\s*'default'", since=mark)
-                check("picking default carries it back", m, t.text(mark)[-600:])
-                t.settle(quiet=3.0, cap=40)
-            mark = t.type("/exit")
-            m = t.expect(r"LOOP-DONE rc=\d+", since=mark, timeout=30)
-            check(f"/exit ends the terminal's loop ({door})", m, t.text(mark)[-400:])
-        finally:
-            t.close()
-            kill_sandbox_procs()
-        left = list((home / ".claude-accounts/run").glob("*")) if (home / ".claude-accounts/run").exists() else []
-        check(f"no notes left behind ({door})", not left, left)
-        done = sorted(default.glob("projects/*/*.jsonl"))
-        check(f"one conversation the whole time ({door})", len(done) == 1, [p.name for p in done])
-        for f in done:
-            f.unlink()
+        mark = t.type("/exit")
+        m = t.expect(r"LOOP-DONE rc=\d+", since=mark, timeout=30)
+        check(f"/exit ends the terminal's loop ({door})", m, t.text(mark)[-400:])
+    finally:
+        t.close()
+        kill_sandbox_procs()
+    left = list((home / ".claude-accounts/run").glob("*")) if (home / ".claude-accounts/run").exists() else []
+    check(f"no notes left behind ({door})", not left, left)
+    done = sorted(default.glob("projects/*/*.jsonl"))
+    check(f"one conversation the whole time ({door})", len(done) == 1, [p.name for p in done])
+    for f in done:
+        f.unlink()
+
+
+try:
+    if PART == "setup":
+        setup()
+    else:
+        commands({"mod": "the mod", "files": "the command files"}[PART])
 finally:
     kill_sandbox_procs()
     shutil.rmtree(S, ignore_errors=True)

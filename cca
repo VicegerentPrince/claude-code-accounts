@@ -17,6 +17,7 @@ import errno
 import getpass
 import hashlib
 import json
+import mmap
 import os
 import re
 import select
@@ -103,14 +104,17 @@ SESSION_VARS = (
     "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SSE_PORT",
     "CLAUDE_CODE_SCRATCHPAD_DIR",
 )
-CCA_VARS = ("CCA_ACCOUNT", "CCA_ACCOUNT_DIR", "CCA_USE", "CCA_SHELL", "CCA_ON_TOKEN")
+CCA_VARS = ("CCA_ACCOUNT", "CCA_ACCOUNT_DIR", "CCA_USE", "CCA_SHELL", "CCA_ON_TOKEN", "CCA_CARRIED", "CCA_BUSY",
+            "CCA_LIMITED")
+# Claude Code's own switch for its question about another account (2.1.339), read once, when a session starts
+NO_QUESTION = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 # Set by cca so an account session writes its memory without asking (see
 # shared_memory_base); never carried into another account or the default one.
 MEMORY_VARS = ("CLAUDE_CODE_REMOTE_MEMORY_DIR",)
 
 COMMANDS = {"run", "add", "login", "token", "ls", "list", "status", "map", "unmap", "which",
             "use", "pick", "global", "rename", "switch", "usage", "browser", "doctor", "rm", "remove", "reset-settings",
-            "setup-shell", "shell-init", "slash", "carry-on", "keep", "help", "version"}
+            "setup-shell", "shell-init", "slash", "carry-on", "keep", "effort", "question", "help", "version"}
 HIDDEN = ("slash", "carry-on", "shell-init", "keep")   # cca's own, never suggested
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 ACCOUNT_REF_RE = re.compile(r"^@([a-z0-9][a-z0-9._-]{0,31})?$")   # `claude @acme`, `claude @`
@@ -137,6 +141,9 @@ DAY = 86400
 LOGIN_MARGIN = 10 * 60        # treat a sign-in this close to its end as ended
 WARN_LOGIN = 7 * DAY          # warn this long before a sign-in ends, when no 1-year token follows it
 WARN_TOKEN = 30 * DAY         # warn this long before a 1-year token ends
+# An open session says so, once each time, when an account is this close to stopping (see endings)
+LOGIN_ENDS = (WARN_LOGIN, 3 * DAY, DAY, 3 * 3600)
+TOKEN_ENDS = (WARN_TOKEN, 7 * DAY, DAY)
 # Anthropic can end a sign-in any time in the last 3 days before its date, and Claude Code says "Your login
 # expires in N days" all that time. So the 1-year token takes over a little before (see take_over).
 LOGIN_EARLY = 3 * DAY
@@ -558,6 +565,35 @@ def save_config(cfg):
     write_json(CCA_HOME / "config.json", cfg)
 
 
+def own_settings():
+    """config.json as it is, {} when it can't be read: a session starts all the same."""
+    cfg = try_json(CCA_HOME / "config.json", {})
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def asks_first():
+    """Whether Claude Code may ask before a conversation goes on under another account (cca question)."""
+    return own_settings().get("account_question") is not False
+
+
+def start_effort():
+    """The effort level every session starts at (cca effort), or ""."""
+    e = own_settings().get("effort")
+    return e if e in EFFORTS else ""
+
+
+def with_effort(args):
+    """`args`, at that level. One named on the command line or in the environment wins, and what isn't a
+    conversation someone types in (`claude mcp …`, `claude -p`) stays as it is."""
+    level = start_effort()
+    own = any(a in ("--effort", "-p", "--print", "-v", "--version", "-h", "--help") or a.startswith("--effort=")
+              for a in args)
+    if not level or own or os.environ.get("CLAUDE_CODE_EFFORT_LEVEL") or (
+            args and re.fullmatch(r"[a-z][a-z0-9-]*", args[0])):
+        return list(args)
+    return ["--effort", level, *args]
+
+
 def norm_dir(p):
     return os.path.realpath(os.path.expanduser(str(p)))
 
@@ -763,6 +799,100 @@ def someone_else(acct):
     if uuid and meta.get("uuid"):   # an address can change, the id can't
         return (email or "someone else") if uuid != meta["uuid"] else None
     return email if email and meta.get("email") and email.lower() != meta["email"].lower() else None
+
+
+def org_of(acct):
+    """The id of the organisation the account belongs to, as Claude Code notes it, or None."""
+    g = try_json(acct.global_json, {})
+    oa = g.get("oauthAccount") if isinstance(g, dict) else None
+    return (oa.get("organizationUuid") or None) if isinstance(oa, dict) else None
+
+
+def same_organisation(a, b):
+    """Whether two accounts belong to one organisation, by its name and, where both ids are known, by those."""
+    names, ids = [login_info(x)["org"] for x in (a, b)], [org_of(x) for x in (a, b)]
+    return bool(names[0]) and names[0] == names[1] and not (all(ids) and ids[0] != ids[1])
+
+
+def last_org(acct, sid):
+    """The id of the organisation a conversation last went to, as Claude Code notes it in the conversation
+    (with each change, and whose it was at the start), or None."""
+    if not SESSION_ID_RE.match(sid):
+        return None
+    for p in (acct.claude / "projects").glob(f"*/{sid}.jsonl"):
+        try:
+            with open(p, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+                for mark in (b'"type":"credential_org"', b'"type":"session-owner"'):
+                    i = m.rfind(mark)
+                    if i < 0:
+                        continue
+                    line = json.loads(m[m.rfind(b"\n", 0, i) + 1:(m.find(b"\n", i) + 1) or len(m)])
+                    org = (line.get("attachment") or line).get("organizationUuid")
+                    if isinstance(org, str) and org:
+                        return org
+        except (OSError, ValueError, AttributeError):   # (an empty file can't be mapped)
+            continue
+    return None
+
+
+def moved_here(sid, acct):
+    """What someone should know who reopened a conversation while Claude Code doesn't ask (cca question): it was on
+    another organisation's account, and their next message sends it to this one. Returns (the sentence, that account
+    or None), or (None, None) when it stays where it was."""
+    if os.environ.get(NO_QUESTION) != "1" or os.environ.get("CCA_CARRIED") == sid:
+        return None, None
+    here, was = org_of(acct), last_org(acct, sid)
+    if not here or not was or was == here:
+        return None, None
+    frm = next((shown(n) for n in [DEFAULT] + account_names() if org_of(Account(n)) == was), None)
+    if not frm:
+        return f"This conversation was on another account until now. Your next message sends it to '{shown(acct.name)}'.", None
+    return (f"This conversation was on '{frm}' until now. Your next message sends it to '{shown(acct.name)}'. "
+            f"To go on on '{frm}': /account-switch {frm}"), frm
+
+
+def endings(now=None):
+    """{account: (when it stops, how many of the moments to say so have passed)} for those that stop soon with nothing
+    to follow: a sign-in without a 1-year token behind it, or that token itself."""
+    now, out = time.time() if now is None else now, {}
+    for n in account_names():
+        li, ti = signin_info(Account(n)), token_info(Account(n))
+        if token_usable(ti):
+            ends, marks = ti["expires"], TOKEN_ENDS
+        elif login_usable(li) and not li["token"]:
+            ends, marks = li["expires"], LOGIN_ENDS
+        else:
+            continue   # it has stopped, or never started
+        passed = sum(ends - now < m for m in marks) if ends else 0
+        if passed:
+            out[n] = (int(ends), passed)
+    return out
+
+
+def untold(told=None):
+    """What of that no session has said yet."""
+    told = try_json(CCA_HOME / "cache" / "told.json", {}) if told is None else told
+    told = told if isinstance(told, dict) else {}
+
+    def said(n, ends, passed):
+        t = told.get(n)
+        return isinstance(t, list) and len(t) == 2 and abs(t[0] - ends) < DAY and t[1] >= passed
+    return {n: e for n, e in endings().items() if not said(n, *e)}
+
+
+def say_endings():
+    """Say it, in the one session that asks first: {"note": the lines}, or {}."""
+    path = CCA_HOME / "cache" / "told.json"
+    with locked(CCA_HOME / "cache" / ".told.lock"):
+        told = try_json(path, {})
+        told = told if isinstance(told, dict) else {}
+        new = untold(told)
+        if not new:
+            return {}
+        write_json(path, {n: e for n, e in {**told, **{n: list(e) for n, e in new.items()}}.items() if Account(n).exists()})
+    return {"note": "\n".join(
+        f"'{n}' stops {until(ends)}: its {'1-year token ends' if token_usable(token_info(Account(n))) else 'sign-in ends, and no 1-year token follows it'}. "
+        f"One sign-in settles it for a year: /account-login {n}" for n, (ends, _) in sorted(new.items(), key=lambda x: x[1][0]))}
 
 
 def set_person(meta, uuid, email):
@@ -1432,6 +1562,7 @@ def fresh_usage(names=None, wait=CHECK_WAIT, looking=True):
 # `cca login <name>` puts a normal sign-in back for its month.
 SIGNIN_KEEPS = ("subscriptionType", "subscriptionTypeSource", "rateLimitTier", "accountUuid", "organizationUuid")
 RETRY_TAKEOVER = 15 * 60
+LIMIT_PROMPT = "The usage limit that stopped you is out of the way now. Carry on where you left off."
 RESCUE_PROMPT = ("This session's Claude sign-in ended in the middle of that, and cca has put it right. "
                  "Carry on where you left off.")
 
@@ -1843,16 +1974,29 @@ def cmd_keep(args):
     """cca's own. `keep NAME…`: the takeovers that are due, in the background (start_keeper). `--session`, from
     the mod's timer: start those if need be, and say what this session's account runs on. `--rescue`, from the
     mod when a turn failed on its sign-in. `--seat`, from the mod when the session's seat is gone: main has put
-    it back by now."""
-    pos, opt = take_flags(args, {"--session": False, "--rescue": False, "--seat": False})
+    it back by now. `--opened ID`, with `--session`: a conversation just opened there. `--ending`, from the mod when
+    someone types: the accounts that stop soon. `--mod`, from exec_claude: whether this Claude Code loads the mod."""
+    pos, opt = take_flags(args, {"--session": False, "--rescue": False, "--seat": False, "--opened": True,
+                                 "--ending": False, "--mod": False})
     if opt.get("--seat"):
         return 0
     if opt.get("--rescue"):
         print(json.dumps(rescue(Session())))
         return 0
+    if opt.get("--ending"):
+        print(json.dumps(say_endings()))
+        return 0
+    if opt.get("--mod"):
+        _carry_on_alone()
+        if own_settings().get("slash_commands"):
+            tend_slash_commands(mod_loads(check=True)[0])
+        return 0
     if opt.get("--session"):
         start_keeper()
-        name = Session().account
+        if own_settings().get("slash_commands") and mod_loads()[0] is not False:
+            remove_slash_commands()   # the mod is what's asking, so it answers the / commands
+        sess = Session()
+        name = sess.account
         acct = Account(name) if name else None
         out = {}
         if acct and not acct.is_default and acct.exists():
@@ -1861,6 +2005,11 @@ def cmd_keep(args):
                 out["tell"] = on_token_for_claude(acct)
             elif news := signin_news(acct):
                 out["news"] = news
+        if opt.get("--opened") and acct and acct.exists():
+            moved, was = moved_here(opt["--opened"], acct)
+            out.update({k: v for k, v in (("moved", moved), ("was", was)) if v})
+        if untold():
+            out["due"] = True
         print(json.dumps(out))
         return 0
     _carry_on_alone()
@@ -1991,6 +2140,8 @@ def with_session_extras(env):
     shell = os.environ.get("CCA_SHELL") or ""
     if shell.isdigit():
         env["CCA_SHELL"] = shell
+    if not asks_first():
+        env[NO_QUESTION] = "1"
     mod = str(CCA_HOME / "mod")
     if (CCA_HOME / "mod" / ".claude-plugin" / "plugin.json").is_file():
         dirs = [d for d in (env.get("CLAUDE_CODE_PLUGIN_DIRS") or "").split(os.pathsep) if d]
@@ -2067,6 +2218,8 @@ def claude_bin():
 
 def exec_claude(args, env):
     binary = claude_bin()
+    if own_settings().get("slash_commands") and os.environ.get("CCA_OFFLINE") != "1" and mod_loads() == (None, None):
+        _in_background("keep", "--mod")   # a new Claude Code, or a new mod: does it load?
     sys.stdout.flush()
     sys.stderr.flush()
     cfg = env.get("CLAUDE_CONFIG_DIR") or str(DEFAULT_DIR)
@@ -2286,6 +2439,8 @@ _cca() {
       'login:renew an account'\''s sign-in'
       'token:make a new 1-year token'
       'browser:open claude.ai in an account'\''s own browser'
+      'effort:the effort level every session starts at'
+      'question:whether Claude Code asks before a conversation goes to another account'
       'doctor:check every account'
       'rm:delete an account'
       'reset-settings:drop settings an account changed for itself'
@@ -2303,6 +2458,10 @@ _cca() {
       (( CURRENT == 3 )) && { compadd -a names; compadd -- --off } ;;
     map)
       if (( CURRENT == 3 )); then compadd -a names; else _files -/; fi ;;
+    effort)
+      (( CURRENT == 3 )) && compadd -- low medium high xhigh max --off ;;
+    question)
+      (( CURRENT == 3 )) && compadd -- --off --on ;;
     unmap|which)
       _files -/ ;;
     *)
@@ -2461,14 +2620,14 @@ cca() {
 """
 
 
-# The slash commands inside Claude. Two doors to the same `cca slash`:
-#   - cca's mod (~/.claude-accounts/mod), which cca loads into every session it
-#     starts. It answers on this computer with no model turn, so the commands
-#     work even when the account is at its limit, and it can show a choice.
-#   - command files in ~/.claude/commands (`cca setup-shell` adds them), for
-#     sessions without the mod: a client's organisation may turn mods off. They
-#     run `cca slash` through `!` and Claude shows what it printed.
-# When both are there, the mod answers and the file never runs.
+# The slash commands inside Claude are cca's mod (~/.claude-accounts/mod), which
+# cca loads into every session it starts. It answers on this computer with no
+# model turn, so they work even when the account is at its limit, it can show a
+# choice, and they run at once, while Claude works too.
+# For a Claude Code that doesn't load the mod (mod_loads), command files in
+# ~/.claude/commands stand in: they run `cca slash` through `!`, and Claude shows
+# what it printed. Only then, because Claude Code takes a command file before a
+# mod's command of the same name, and makes it wait until Claude is done.
 SLASH_COMMANDS = (
     ("accounts", "📋 Your Claude accounts: limits left, sign-ins, which one this project uses (cca)", ""),
     ("account-switch", "🔀 Carry this conversation on to another Claude account (cca)", "[account]"),
@@ -2488,12 +2647,17 @@ MOD_TS = r"""// Written by cca (Claude accounts), which rewrites it when cca cha
 // The /accounts and /account-* commands, answered on this computer with no model
 // turn, so they work even when an account is at its limit. cca does the work:
 // this file passes the words on, shows a choice when cca asks for one, and
-// prints what cca says. It also has cca keep the accounts signed in while a
-// session is open (see keep and rescue below).
+// prints what cca says. They run while Claude works too, so a switch doesn't
+// wait for it. It also has cca keep the accounts signed in while a session is
+// open (see keep and rescue below).
 import type { Register } from 'claude-code'
 
 const CCA = __CCA__
 const COMMANDS: { name: string; description: string; argumentHint?: string }[] = __COMMANDS__
+// These close the session, or move an account's folder: they wait until Claude is done. (So does a switch
+// where Claude Code still asks about the other account: it would stop the work to ask.)
+const WAITS = new Set(['account-login', 'account-add', 'account-rename'])
+const GO_ON = __GO_ON__
 
 type Ask = { question: string; header?: string; options: { label: string; value: string }[]; then: string[] }
 
@@ -2511,6 +2675,45 @@ function askOf(out: string): Ask | undefined {
 // description) and the ones it registers. A command file of yours that has one
 // of these names stays yours.
 const ours = new Set<string>()
+let offered = 0
+
+// Where cca's command files are still there (an older cca wrote them), Claude Code
+// takes those: they wait until Claude is done, and what's registered beside them is
+// gone with them. cca deletes them once this file is loaded (see keep), so the
+// commands are offered until each one is this file's own. True when they are.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function offer($: any): Promise<boolean> {
+  offered = Date.now()
+  const have = new Map<string, { description: string; source?: string }>()
+  try {
+    for (const c of await $.command.list()) have.set(c.name, c)
+  } catch {}
+  let all = true
+  for (const c of COMMANDS) {
+    const there = have.get(c.name)
+    if (there && !there.description.startsWith(c.description)) {
+      ours.delete(c.name)
+      continue
+    }
+    if (there?.source === 'plugin' && ours.has(c.name)) continue
+    if (there && there.source !== 'plugin') all = false
+    try {
+      await $.command.register(WAITS.has(c.name) ? c : { ...c, immediate: true })
+      ours.add(c.name)
+    } catch {
+      if (there) ours.add(c.name)
+    }
+  }
+  return all
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function offerAgain($: any): Promise<void> {
+  for (let i = 0; i < 40; i++) {
+    await $.clock.sleep(1500)
+    if (await offer($)) return
+  }
+}
 
 // Account names for the typeahead, with their limits; cca refreshes them.
 type Name = { name: string; description: string }
@@ -2552,21 +2755,52 @@ let account = ''
 let onToken: boolean | undefined
 let tell = ''
 let looked: Promise<boolean> | undefined
-type Look = { account?: string; token?: boolean; note?: string; tell?: string; news?: string }
+let due = false // an account stops soon, and no session has said so yet
+let opens = 0
+let moved = ''
+// The account this conversation last got an answer on, when it has moved since, and the turn it moved in
+let cameFrom = ''
+let movedIn = 0
+type Look = {
+  account?: string; token?: boolean; note?: string; tell?: string; news?: string; moved?: string; was?: string
+  due?: boolean
+}
 
+// `opened`: the id of a conversation that has just been opened here, perhaps one from another account.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function keep($: any): Promise<boolean> {
+async function keep($: any, opened = ''): Promise<boolean> {
   try {
-    const r = await $.process.run([CCA, 'keep', '--session'], { env: await $.process.hookEnv(), timeoutMs: 90000 })
+    const look = [CCA, 'keep', '--session', ...(opened ? ['--opened', opened] : [])]
+    const r = await $.process.run(look, { env: await $.process.hookEnv(), timeoutMs: 90000 })
     const d = JSON.parse(r.stdout.trim()) as Look
     if (d.account === account && onToken === false && d.token && d.note) $.ui.log(d.note)
     if (d.news) $.ui.log(d.news)
+    if (d.moved && d.moved !== moved) $.ui.log(d.moved)
+    if (opened) {
+      moved = d.moved ?? ''
+      cameFrom = d.was ?? ''
+      movedIn = turns
+    }
+    due = Boolean(d.due)
     account = d.account ?? ''
     onToken = d.token
     tell = d.tell ?? ''
     return Boolean(d.news)
   } catch {
     return false // at the next look
+  }
+}
+
+// That an account stops soon is said once, in the session someone types in.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function sayDue($: any): Promise<void> {
+  due = false
+  try {
+    const r = await $.process.run([CCA, 'keep', '--ending'], { env: await $.process.hookEnv(), timeoutMs: 20000 })
+    const d = JSON.parse(r.stdout.trim()) as { note?: string }
+    if (d.note) $.ui.log(d.note)
+  } catch {
+    // at the next look
   }
 }
 
@@ -2621,7 +2855,46 @@ async function seatedOn($: any): Promise<string> {
 // in and the session carries on, once in ten minutes at most, and not when
 // another turn has started meanwhile.
 let turns = 0
+let running = false
 let rescued = 0
+
+// A turn that an account's limit stopped. Claude Code waits for that limit to
+// pass, on another account too, so after a switch the work goes on from here:
+// not when something was sent meanwhile, nor over words in the prompt box, nor
+// where Claude Code still asks about the other account (cca question).
+let limited = -1
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function stopped($: any): Promise<boolean> {
+  if (!interactive || limited !== turns || running || (await asksFirst($))) return false
+  try {
+    return !(await $.prompt.read()).text.trim()
+  } catch {
+    return false
+  }
+}
+
+// Claude is at work, or an agent it started is: closing the session would cut that off.
+// (The session's own state is no help here: it's busy with the command that asks.)
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function working($: any): Promise<boolean> {
+  if (running) return true
+  try {
+    return (await $.agent.list()).some((a: { status: string }) => ['pending', 'running', 'waiting'].includes(a.status))
+  } catch {
+    return false
+  }
+}
+
+// Whether Claude Code asks before a conversation goes on under another account (cca question).
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function asksFirst($: any): Promise<boolean> {
+  try {
+    return (await $.env.get('CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG')) !== '1'
+  } catch {
+    return true
+  }
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function rescue($: any): Promise<void> {
@@ -2640,30 +2913,44 @@ async function rescue($: any): Promise<void> {
   }
 }
 
+const SOON = 'Your accounts are shown as soon as this step is done.'
+const plain = (text: string) => (text.split('\n')[0] ?? '').replace(/[*`✅]/g, '').trim()
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function goOnThere($: any): Promise<void> {
+  try {
+    await $.clock.sleep(200) // the command's own words first
+    if (await stopped($)) await $.prompt.submit({ text: GO_ON })
+  } catch {
+    // someone types it
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     interactive = e.isInteractive
     if (interactive) {
-      looked = keep($)
-      $.clock.every(LOOK_EVERY, () => void keep($))
+      let id = ''
+      try {
+        id = await $.session.id()
+      } catch {}
+      looked = keep($, id)
+      $.clock.every(LOOK_EVERY, () => {
+        void keep($)
+        void offer($)
+      })
     }
-    const have = new Map<string, string>()
-    try {
-      for (const c of await $.command.list()) have.set(c.name, c.description)
-    } catch {}
-    for (const c of COMMANDS) {
-      const theirs = have.get(c.name)
-      if (theirs === undefined) {
-        try {
-          await $.command.register(c)
-          ours.add(c.name)
-        } catch {}
-      } else if (theirs.startsWith(c.description)) {
-        ours.add(c.name)
-      }
-    }
+    if (await asksFirst($)) WAITS.add('account-switch')
+    if (!(await offer($))) void offerAgain($)
     void refresh($)
     return next(e)
+  })
+
+  // Another conversation opened in this session with /resume (session.start did it for the first one)
+  on('classic.SessionStart', async ($, e, next) => {
+    const res = await next(e)
+    if (opens++ && interactive && e.source === 'resume') void keep($, e.session_id)
+    return res
   })
 
   // Claude hears that the browser and the connectors are off on a token, and how
@@ -2676,13 +2963,25 @@ export const register: Register = on => {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    if (due && interactive && (e.origin?.kind ?? 'composer') === 'composer') void sayDue($)
     await seated($)
     return next(e)
   })
 
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) turns++
+    if (e.agentId === undefined) {
+      turns++
+      running = true
+    }
     await seated($)
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      running = false
+      if (e.reason === 'answer' && turns > movedIn) cameFrom = ''
+    }
     return next(e)
   })
 
@@ -2696,7 +2995,16 @@ export const register: Register = on => {
 
   on('classic.StopFailure', async ($, e, next) => {
     const res = await next(e)
-    if (interactive && e.error === 'authentication_failed') void rescue($)
+    if (interactive && e.error === 'authentication_failed') {
+      // Anthropic can refuse a conversation from another organisation (403). The sign-in is fine then.
+      const said = e.last_assistant_message ?? ''
+      const here = e.agent_id === undefined && /\b403\b/.test(said) && !/token/i.test(said) ? await seatedOn($) : ''
+      if (here && cameFrom && cameFrom !== here) {
+        $.ui.log(`Anthropic won't go on with this conversation on '${here}'. Nothing is lost: /account-switch ${cameFrom} ` +
+          `takes it back, and /account-switch alone lists your other accounts.`)
+      } else void rescue($)
+    }
+    if (e.error === 'rate_limit' && e.agent_id === undefined) limited = turns
     return res
   })
 
@@ -2707,6 +3015,8 @@ export const register: Register = on => {
   })
 
   on('prompt.autocomplete', async ($, e, next) => {
+    // Such a file may have come and gone since: the commands are there before Enter all the same
+    if (/^\/acc/.test(e.text) && Date.now() - offered > 2000) await offer($)
     const res = await next(e)
     const m = /^\/(account-[a-z]+)(\s+)?(\S*)$/.exec(e.text.slice(0, e.cursor))
     if (!m || !(m[1] in TAKES_NAME) || !ours.has(m[1])) return res
@@ -2729,9 +3039,18 @@ export const register: Register = on => {
   for (const c of COMMANDS) {
     on('command.run', { command: c.name }, async ($, e, next) => {
       if (!ours.has(c.name)) return next(e)
-      const env = { ...(await $.process.hookEnv()), CCA_ASK: '1' }
+      const switches = c.name === 'account-switch'
+      const was = switches ? await seatedOn($) : ''
       const cwd = await $.session.root()
-      const cca = (argv: string[]) => $.process.run([CCA, ...argv], { env, cwd, timeoutMs: 60000 })
+      let goOn = false
+      let busy = false
+      const cca = async (argv: string[]) => {
+        goOn = switches && (await stopped($))
+        busy = !goOn && (await working($))
+        const now = { ...(busy ? { CCA_BUSY: '1' } : {}), ...(goOn ? { CCA_LIMITED: '1' } : {}) }
+        const env = { ...(await $.process.hookEnv()), CCA_ASK: '1', ...now }
+        return $.process.run([CCA, ...argv], { env, cwd, timeoutMs: 60000 })
+      }
       let r = await cca(['slash', c.name, '--raw', e.args])
       for (let i = 0; i < 12; i++) {
         const ask = askOf(r.stdout)
@@ -2748,6 +3067,17 @@ export const register: Register = on => {
       void refresh($)
       try { $.ui.invalidate('ui.render') } catch { /* the status line catches up with the next reply */ }
       const text = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join('\n')
+      const here = switches ? await seatedOn($) : ''
+      if (here && was && here !== was) {
+        cameFrom ||= was
+        movedIn = turns
+      }
+      if (goOn && here && here !== was) void goOnThere($)
+      // While Claude works, this text is shown only once its current step is done
+      if (running) {
+        const moved = here && here !== was ? `On '${here}' now. Claude goes on working.` : ''
+        $.ui.toast(moved || (c.name === 'accounts' ? SOON : plain(text)), { timeoutMs: 8000 })
+      }
       return { text: text || `cca stopped (exit ${r.exitCode}).`, isTextDisplayOnly: true }
     })
   }
@@ -2758,7 +3088,7 @@ export const register: Register = on => {
 def mod_files():
     commands = [{"name": n, "description": d, **({"argumentHint": h} if h else {})} for n, d, h in SLASH_COMMANDS]
     ts = (MOD_TS.replace("__CCA__", json.dumps(os.path.realpath(__file__)))
-          .replace("__COMMANDS__", json.dumps(commands, indent=2)))
+          .replace("__COMMANDS__", json.dumps(commands, indent=2)).replace("__GO_ON__", json.dumps(LIMIT_PROMPT)))
     manifest = {"name": "cca", "version": VERSION,
                 "description": "The /accounts and /account-* commands of cca (Claude accounts)"}
     return {".claude-plugin/plugin.json": json.dumps(manifest, indent=2) + "\n",
@@ -2800,6 +3130,44 @@ def sync_slash_commands(create):
     return made, theirs
 
 
+def mod_loads(check=False):
+    """Whether this Claude Code loads cca's mod: (True, False or None, why not). (None, None): not asked yet. `check`
+    asks Claude Code, which takes a second; the answer is kept for this version of both."""
+    path = CCA_HOME / "cache" / "mod.json"
+    try:
+        b = claude_bin()
+        st = os.stat(b)
+    except (CcaError, OSError) as e:
+        return None, str(e)
+    key = [os.path.realpath(b), st.st_size, int(st.st_mtime),
+           hashlib.sha256("".join(mod_files().values()).encode()).hexdigest()[:16]]
+    if not check:
+        seen = try_json(path, {})
+        return (seen.get("loads"), seen.get("why")) if isinstance(seen, dict) and seen.get("key") == key else (None, None)
+    loads = why = None
+    try:
+        r = subprocess.run([b, "plugin", "validate", str(CCA_HOME / "mod")], capture_output=True, text=True, timeout=120,
+                           stdin=subprocess.DEVNULL)
+        said = r.stdout + r.stderr
+        # its reason comes under "✘ Found 1 error:", after any warnings
+        m = re.search(r"✘ Found \d+ errors?:\s*❯?\s*(.+)", said)
+        last = [line.strip() for line in said.splitlines() if line.strip()] or [f"exit {r.returncode}"]
+        loads, why = r.returncode == 0, "" if r.returncode == 0 else (m.group(1).strip() if m else last[-1])[:300]
+    except (OSError, subprocess.TimeoutExpired) as e:
+        why = str(e)
+    write_json(path, {"key": key, "loads": loads, "why": why})
+    return loads, why
+
+
+def tend_slash_commands(loads):
+    """The mod answers the / commands, also while Claude works. A command file of the same name would go first and wait
+    until Claude is done, so cca's files are there only for a Claude Code that doesn't load the mod (they go through
+    Claude). Returns (the ones written, the ones that are yours)."""
+    if loads:
+        remove_slash_commands()
+    return sync_slash_commands(create=loads is False)
+
+
 def remove_slash_commands():
     gone = []
     for name, _d, _h in SLASH_COMMANDS:
@@ -2831,9 +3199,8 @@ def install_helpers():
                          f'#!/usr/bin/env bash\nexec "{Path(py).as_posix()}" "{Path(me).as_posix()}" "$@"\n', 0o755)
     for rel, text in mod_files().items():
         write_if_changed(CCA_HOME / "mod" / rel, text, 0o644)
-    cfg = try_json(CCA_HOME / "config.json", {})
-    if isinstance(cfg, dict) and cfg.get("slash_commands"):
-        sync_slash_commands(create=False)
+    if own_settings().get("slash_commands"):
+        tend_slash_commands(mod_loads()[0])
 
 
 # ------------------------------------------------- sharing with ~/.claude
@@ -4121,11 +4488,13 @@ def print_banner(acct, mode, li, ti, why=None):
              f"cca login {acct.name}")
 
 
-def launch(acct, args, force=None, why=None, ask=True, wait=0):
+def launch(acct, args, force=None, why=None, ask=True, wait=0, carried=""):
     """Start Claude as the account. One that needs a sign-in first offers it,
-    unless `ask` is off (nobody may be there); `wait` limits that question."""
+    unless `ask` is off (nobody may be there); `wait` limits that question.
+    `carried`: the id of a conversation someone has just moved there."""
+    args, moved = with_effort(args), {"CCA_CARRIED": carried} if carried else {}
     if acct.is_default:
-        exec_claude(args, default_env())
+        exec_claude(args, {**default_env(), **moved})
     if not acct.exists():
         die(f"There's no account called '{acct.name}'. `cca ls` lists them.")
     notes, carried = prepare(acct)
@@ -4153,7 +4522,7 @@ def launch(acct, args, force=None, why=None, ask=True, wait=0):
         warn(n)
     if carried:
         say(dim(f"  '{acct.name}' keeps its own settings for: {', '.join(sorted(carried))}"))
-    env = account_env(acct, mode, token)
+    env = {**account_env(acct, mode, token), **moved}
     if mode == "token" or li["token"]:
         env["CCA_ON_TOKEN"] = "1"   # switch_in_place: Claude Code decides about Chrome when a session starts
     if seat_ok(acct, mode):
@@ -4470,6 +4839,58 @@ def cmd_global(args):
     return 0
 
 
+def cmd_effort(args):
+    """The effort level every session starts at. Claude Code forgets /effort max when a session ends."""
+    pos, opt = take_flags(args, {"--off": False})
+    cfg = load_config()
+    if opt.get("--off") or pos == ["off"]:
+        cfg.pop("effort", None)
+        save_config(cfg)
+        say(green("✓ ") + "Sessions start at Claude Code's own effort level again.")
+        return 0
+    if not pos:
+        now = start_effort()
+        say(f"Every session starts at {now} effort." if now else "Sessions start at Claude Code's own effort level.")
+        say(dim("  Back to Claude Code's own: cca effort --off" if now else f"  Set one: cca effort {'|'.join(EFFORTS)}"))
+        return 0
+    if len(pos) != 1 or pos[0] not in EFFORTS:
+        die(f"Usage: cca effort {'|'.join(EFFORTS)}   or   cca effort --off")
+    cfg["effort"] = pos[0]
+    save_config(cfg)
+    say(green("✓ ") + f"Every session you start from now on begins at {pos[0]} effort. /effort still changes it in a session.")
+    say(dim("  A higher level uses up an account's limits faster. Back to Claude Code's own: cca effort --off"))
+    return 0
+
+
+def cmd_question(args):
+    """Claude Code's question before a conversation goes on under another account."""
+    pos, opt = take_flags(args, {"--off": False, "--on": False})
+    if pos in (["off"], ["on"]):
+        opt[f"--{pos.pop()}"] = True
+    if pos or (opt.get("--off") and opt.get("--on")):
+        die("Usage: cca question [--off | --on]")
+    cfg = load_config()
+    if opt.get("--off"):
+        cfg["account_question"] = False
+        save_config(cfg)
+        say(green("✓ ") + "Claude Code no longer asks before a conversation goes on under another account, in the sessions "
+            "you start from now on. A switch just carries on.")
+        say(dim("  Reopen a conversation from another organisation's account, and cca says so in a line instead."))
+        say(dim("  One that's open now reopens by itself the first time you switch it. The question back: cca question --on"))
+    elif opt.get("--on"):
+        cfg.pop("account_question", None)
+        save_config(cfg)
+        say(green("✓ ") + "Claude Code asks again before a conversation goes on under another account, in the sessions you "
+            "start from now on.")
+    elif asks_first():
+        say("Claude Code asks before a conversation goes on under another account, after a switch too.")
+        say(dim("  Stop it asking: cca question --off"))
+    else:
+        say("Claude Code doesn't ask before a conversation goes on under another account.")
+        say(dim("  The question back: cca question --on"))
+    return 0
+
+
 def cmd_map(args):
     pos, _ = take_flags(args, {})
     if len(pos) not in (1, 2):
@@ -4553,11 +4974,15 @@ def cmd_use(args):
 # renewed under Claude Code's lock by whichever session uses it, and the link
 # turns while both accounts' locks are held, so no renewal is half done.
 #
-# Claude Code (2.1.339) checks whose a conversation is. After a switch it holds
-# the next message ("This session belongs to another account, so nothing was
-# sent") and asks on the one after: "Copy to <account> and continue" copies the
-# conversation to the new account, on this computer, and sends the message.
-# The question is Claude Code's own; cca can't answer it for you.
+# It works in the middle of a turn: what's on its way finishes on the old account,
+# the next request goes to the new one, and Claude Code sends the conversation
+# again in full there, since the new account can't see the old one's.
+#
+# Claude Code (2.1.339) checks whose a conversation is: with the next message
+# after a switch it asks, twice, whether it may go to the other account, and then
+# sends a copy of the conversation. Its own switch turns that off (NO_QUESTION),
+# and is read only when a session starts: `cca question --off` sets it for every
+# session cca starts. The conversation then just goes on, in the same file.
 #
 # Sessions without a seat reopen instead (see handoff): your default account
 # (its .claude.json isn't in its folder), an account whose 1-year token goes
@@ -4858,6 +5283,21 @@ def why_not_in_place(cur, acct, mode):
     return None
 
 
+QUESTION_STEPS = ("Enter alone says no both times: choose \"Copy to … and continue\", then \"Continue\".")
+
+
+def question_ahead(kept_open=False):
+    """What the next message brings when Claude Code still asks in this session, or ""."""
+    if os.environ.get(NO_QUESTION) == "1":
+        return ""
+    text = f"With your next message Claude Code asks about the other account, twice. {QUESTION_STEPS} "
+    if asks_first():
+        return text + "To stop it asking: `cca question --off`"
+    kept = ", and cca keeps it open for the command that's still running in it" if kept_open else ""
+    return text + (f"Only here, since this session started before you turned that off{kept}: `/exit`, then `claude -c`, "
+                   "goes on without it.")
+
+
 def switch_in_place(sess, name):
     """Move a seated session to another account without closing it (0). None:
     it reopens there instead, and cca has said why if it isn't obvious."""
@@ -4873,16 +5313,22 @@ def switch_in_place(sess, name):
     except NeedsSignIn:
         return None   # reopening signs it in first, or says why it can't
     why = why_not_in_place(cur, acct, mode)
+    asks = question_ahead()
+    if asks and not why and not asks_first() and sess.waiting_shell():
+        if commands_running(sess.pid):
+            asks = question_ahead(kept_open=True)
+        else:
+            why = "it started before you turned off Claude Code's question about another account, and would still ask"
     if why:
         say(dim(f"(This session reopens instead of switching in place: {why}.)"))
         return None
     turn_seat(sess.seat, acct)
-    good(f"This session runs on '{acct.name}' now ({usage_text(plan_usage(acct))}). Nothing restarted, and "
-         "every sign-in stayed with its own account.")
-    say("Claude Code checks once before a conversation moves to another account: your next message stops with "
-        "\"This session belongs to another account\". Send it again, choose \"Copy to … and continue\" "
-        f"(Enter alone exits), then \"Continue\". The copy stays on this computer; the original stays with "
-        f"'{cur.name}'.")
+    good(f"This session runs on '{acct.name}' now ({usage_text(plan_usage(acct))})."
+         + (" Claude goes on working there." if os.environ.get("CCA_BUSY") == "1" and not asks else ""))
+    if asks:
+        say(asks)
+    elif os.environ.get("CCA_LIMITED") == "1":
+        say(f"Claude carries on there by itself. The line about the limit is '{cur.name}''s: Esc clears it.")
     if os.environ.get("CCA_ON_TOKEN") and not on_token(acct):
         say("Claude in Chrome and claude.ai connectors stay off in this session, because it started on a 1-year "
             f"token. To have them on '{acct.name}': /exit, then claude @{acct.name} -c")
@@ -4948,6 +5394,24 @@ def _ancestors(pid):
     return out
 
 
+def commands_running(pid):
+    """Whether a command Claude started still runs in session `pid`: a dev server in the background, say, which closing
+    the session would end. Claude Code starts each one from its snapshot of the person's shell. (Linux)"""
+    mine = _ancestors(os.getpid())
+    try:
+        others = [int(p) for p in os.listdir("/proc") if p.isdigit() and int(p) not in mine]
+        for p in others:
+            if _ppid(p) == pid:
+                try:
+                    if b"/shell-snapshots/" in Path(f"/proc/{p}/cmdline").read_bytes():
+                        return True
+                except OSError:
+                    pass   # it has just ended
+    except OSError:
+        pass
+    return False
+
+
 def run_dir():
     d = CCA_HOME / "run"
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -4986,6 +5450,11 @@ def handoff(action, name=None, confirmed=False, email=None, prompt=None, wait=0,
         die("Which account? /account-login <account>")
     if action == "login" and name == DEFAULT:
         die("Your default account signs in with /login.")
+    if os.environ.get("CCA_BUSY") == "1":   # the mod: Claude is working, and closing the session would cut it off
+        needs = name and name != DEFAULT and not standing(login_info(Account(name)), token_info(Account(name)))
+        say("Claude is still working, so nothing changed. " + (f"'{name}' needs a sign-in first, and that" if needs else "That")
+            + " closes the session and opens it again. Do it when Claude is done, or press Esc first.")
+        return 1
     shell = sess.waiting_shell()
     if not shell:
         say("This session can't reopen by itself: it wasn't started by plain `claude` (or `cca`) in a terminal "
@@ -5039,8 +5508,15 @@ def cmd_switch(args):
         die("--yes needs the account: cca switch <account> --yes   (with no account, cca asks in the terminal)")
     if pos:
         # In a seat the session goes on as the other account without closing, and Claude Code itself asks
-        # the person before the conversation moves (so cca doesn't ask about another organisation either).
-        done = switch_in_place(Session(), pos[0])
+        # the person before the conversation moves (so cca doesn't ask about another organisation either),
+        # unless they turned that question off: then Claude has to have asked them.
+        sess, to = Session(), get_account(pos[0])
+        if not yes and sess.seat and sess.account and not question_ahead() and not same_organisation(
+                Account(sess.account), to):
+            whose = login_info(to)["org"]
+            die(f"'{to.name}' belongs to another organisation{f' ({whose})' if whose else ''}, and everything in this "
+                f"conversation would go there. Ask the person first, then: cca switch {to.name} --yes")
+        done = switch_in_place(sess, to.name)
         if done is not None:
             return done
         # Claude runs this, often with nobody at the terminal: an account that would stop to ask for a
@@ -5246,9 +5722,9 @@ def confirm_carry(frm, to, wait=0):
     run without --yes, say by Claude) and it would leave the organisation.
     Enter is yes; no answer within `wait` seconds is no (None): the
     conversation stays in its organisation unless someone says otherwise."""
-    a, b = login_info(Account(frm))["org"], login_info(Account(to))["org"]
-    if a and b and a == b:
+    if same_organisation(Account(frm), Account(to)):
         return True
+    b = login_info(Account(to))["org"]
     return confirm(f"Carry this conversation on to '{to}'" + (f" ({b})" if b else "")
                    + "? Everything in it goes to that account.", default=True, wait=wait)
 
@@ -5335,10 +5811,9 @@ def cmd_carry_on(args):
                     say(dim(f"  If it exits instead, this brings the conversation back: claude @{frm} --resume {sid}"))
                 first = CARRY_PROMPT.format(frm=shown(frm), to=shown(name)) if prompt is None else prompt
                 args = carried_args(acct, sid, first, effort)
-                if "--resume" in args:   # (it names the account, or says "your current account")
-                    say(dim("  Claude Code asks once before the conversation moves: choose \"Copy to … and "
-                            "continue\" (Enter alone exits), then \"Continue\"."))
-                launch(acct, args, why=f"carried on from '{frm}'", ask=not alone, wait=wait)
+                if "--resume" in args and asks_first():
+                    say(dim("  Claude Code asks about the other account, twice. " + QUESTION_STEPS))
+                launch(acct, args, why=f"carried on from '{frm}'", ask=not alone, wait=wait, carried=sid)
         elif action == "login":
             acct = get_account(name)
             prepare(acct)
@@ -5432,9 +5907,11 @@ def ask_account(sess, cmd, page=0, typed=None):
         return 0
     fresh_usage(names + ([sess.account] if sess.account and sess.account not in names else []), wait=4)
     usage = {n: plan_usage(Account(n)) for n in names}
+    ready = {n: standing(login_info(Account(n)), token_info(Account(n))) is not None for n in names}
     near = did_you_mean(typed, names) if typed else []
     names.sort(key=lambda n: (n not in near, near.index(n) if n in near else 0,
-                              cmd != "account-switch" and n != sess.account, -usage_rank(usage[n]), n))
+                              cmd != "account-switch" and n != sess.account, ready[n] == (cmd == "account-login"),
+                              -usage_rank(usage[n]), n))
     items = [(switch_label(n, usage[n]) + (" · this conversation" if n == sess.account else ""), n) for n in names]
     if cmd in OFF_CHOICE:
         items.append((OFF_CHOICE[cmd], "--off"))
@@ -5911,6 +6388,20 @@ def setup_shell_windows(remove):
     return 0
 
 
+def say_slash_commands():
+    """Set the / commands up, and say how they get into a session."""
+    loads, why = mod_loads(check=True)
+    made, theirs = tend_slash_commands(loads)
+    if loads:
+        say(green("✓ ") + "/accounts and /account-* are there in every session cca starts.")
+    elif made:
+        say(green("✓ ") + f"Added /{', /'.join(made)} to {tilde(DEFAULT_DIR / 'commands')}, for every account: this Claude "
+            f"Code doesn't load cca's mod ({why}).")
+    for name in theirs:
+        say(yellow("! ") + f"{tilde(DEFAULT_DIR / 'commands' / (name + '.md'))} is your own, so cca left it "
+            f"and /{name} stays yours.")
+
+
 def cmd_setup_shell(args):
     _, opt = take_flags(args, {"--remove": False})
     if IS_WIN:
@@ -5926,9 +6417,7 @@ def cmd_setup_shell(args):
         if not cfg.get("slash_commands"):
             cfg["slash_commands"] = True
             save_config(cfg)
-        made, _theirs = sync_slash_commands(create=True)
-        if made:
-            say(green("✓ ") + f"Added /{', /'.join(made)} to {tilde(DEFAULT_DIR / 'commands')}, for every account.")
+        say_slash_commands()
         return setup_shell_windows(False)
     rc = rc_file()
     text = rc.read_text(encoding="utf-8") if rc.exists() else ""
@@ -5955,12 +6444,7 @@ def cmd_setup_shell(args):
     if not cfg.get("slash_commands"):
         cfg["slash_commands"] = True
         save_config(cfg)
-    made, theirs = sync_slash_commands(create=True)
-    if made:
-        say(green("✓ ") + f"Added /{', /'.join(made)} to {tilde(DEFAULT_DIR / 'commands')}, for every account.")
-    for name in theirs:
-        say(yellow("! ") + f"{tilde(DEFAULT_DIR / 'commands' / (name + '.md'))} is your own, so cca left it "
-            f"and /{name} stays yours.")
+    say_slash_commands()
     if ours:
         say(f"Already in {tilde(rc)}.")
         return 0
@@ -6013,27 +6497,20 @@ def cmd_doctor(args):
     except (CcaError, OSError, subprocess.TimeoutExpired) as e:
         bad(f"Claude Code: {e}")
     install_helpers()
-    mod = CCA_HOME / "mod"
-    if b and (mod / ".claude-plugin" / "plugin.json").is_file():
-        try:
-            r = subprocess.run([b, "plugin", "validate", str(mod)], capture_output=True, text=True, timeout=120,
-                               stdin=subprocess.DEVNULL)
-            if r.returncode == 0:
-                good("/accounts and /account-* load in this Claude Code (cca's mod, in sessions cca starts).")
-            else:
-                last = [line.strip() for line in (r.stdout + r.stderr).splitlines() if line.strip()]
-                bad("cca's mod for /accounts and /account-* doesn't load in this Claude Code ("
-                    + (last[-1] if last else f"exit {r.returncode}") + "). The command files still work, "
-                    "through Claude.")
-        except (OSError, subprocess.TimeoutExpired) as e:
-            note(f"Couldn't check cca's mod: {e}")
-    if load_config().get("slash_commands"):
-        missing = [n for n, _d, _h in SLASH_COMMANDS if not (DEFAULT_DIR / "commands" / f"{n}.md").exists()]
-        if missing:
-            note(f"/{', /'.join(missing)} aren't in {tilde(DEFAULT_DIR / 'commands')} any more, so sessions cca "
-                 "doesn't start lack them. Bring them back: cca setup-shell")
-        else:
-            good(f"The /account command files are in {tilde(DEFAULT_DIR / 'commands')}, for every account.")
+    loads, why = mod_loads(check=True) if b else (None, None)
+    if own_settings().get("slash_commands"):
+        tend_slash_commands(loads)
+    if loads:
+        good("/accounts and /account-* load in this Claude Code (cca's mod, in sessions cca starts).")
+    elif loads is False:
+        bad(f"cca's mod for /accounts and /account-* doesn't load in this Claude Code ({why}). The command files in "
+            f"{tilde(DEFAULT_DIR / 'commands')} do the work meanwhile, through Claude, once it's done with a turn.")
+    elif b:
+        note(f"Couldn't check cca's mod: {why}")
+    if start_effort():
+        good(f"Sessions start at {start_effort()} effort (cca effort).")
+    if not asks_first():
+        good("Claude Code doesn't ask before a conversation goes on under another account (cca question).")
     for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
               "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_BASE_URL"):
         if os.environ.get(k):
@@ -6063,8 +6540,7 @@ def cmd_doctor(args):
              "Their conversations are back in your history; the rest is Claude Code's own and can go.")
     li = login_info(Account(DEFAULT))
     good(f"default: {li['email'] or '?'}, sign-in {describe_signin(li)}")
-    now = time.time()
-    install_helpers()
+    now, differ = time.time(), {}
     for name in account_names():
         a = Account(name)
         with locked(a.dir / ".lock"):
@@ -6112,7 +6588,12 @@ def cmd_doctor(args):
             note(f"{name}: no 1-year token, so it stops when the sign-in ends. Make one: cca token {name}")
         own = account_settings_diff(a)
         if own:
-            note(f"{name}: keeps its own settings for {', '.join(sorted(own))}. To drop them: cca reset-settings {name}")
+            differ[name] = own
+    if differ:
+        keys = sorted({k for own in differ.values() for k in own})
+        one = len(differ) == 1
+        good(f"{', '.join(differ)}: settings of {'its' if one else 'their'} own ({', '.join(keys)}). To drop "
+             f"{'them' if one else 'one account' + chr(39) + 's'}: cca reset-settings {next(iter(differ)) if one else '<name>'}")
     if saved_token_works() is False:
         note("This Claude Code doesn't take a 1-year token saved as a sign-in, so sessions get it in their environment. All "
              "goes on, but /account-switch reopens a session on one.")
@@ -6130,12 +6611,16 @@ ACCENT = "1;38;2;185;163;245"  # the purple of the ◆ label in the status line
 
 
 def _left(ts, short=False):
-    """'26 days left' (or '26d' for the table), '5 h left' (or '5h') under a day."""
+    """'26 days left' (or '26d' for the table), '5 h left' (or '5h') under a day, '12 min left' (or '12m')
+    under an hour."""
     left = ts - time.time()
     if left >= DAY:
         d = int(round(left / DAY))
         return f"{d}d" if short else f"{d} day{'s' if d != 1 else ''} left"
-    h = max(1, int(left // 3600))
+    if left < 3600:
+        m = max(1, int(left // 60))
+        return f"{m}m" if short else f"{m} min left"
+    h = int(left // 3600)
     return f"{h}h" if short else f"{h} h left"
 
 
@@ -6508,13 +6993,16 @@ def cmd_pick(args, mode="start"):
             print(name)
             return 0
         lead = {"continue": ["--continue"], "resume": ["--resume"]}.get(action, [])
+        if any(a in ("-c", "--continue", "-r", "--resume") or a.startswith("--resume=") for a in extra):
+            lead = []   # `cca -r` has said it already
         launch(Account(name), lead + extra)
 
 
 HELP = """cca: use several Claude accounts with Claude Code, side by side.
 
 Switch
-  cca                         pick an account with the arrow keys, start Claude here
+  cca [options]               pick an account with the arrow keys, start Claude here
+                              (cca -r: then choose a conversation, cca -c: the last one)
   claude @acme [options]      Claude as acme, this once (claude @acme -c continues)
   claude @                    pick an account, then start Claude
   cca use acme                this terminal uses acme for plain `claude`
@@ -6525,8 +7013,14 @@ Switch
   cca global acme             acme in every folder without a mapping (--off: undo)
   cca which [folder]          which account plain `claude` uses there, and why
 
+Every session
+  cca effort max              start each one at this effort level (--off: Claude Code's own)
+  cca question --off          Claude Code stops asking before a conversation goes on under
+                              another account, so a switch just carries on (--on: undo)
+
 Inside Claude (they run on this computer, so they work at a limit too)
-  /account-switch [name]      move this session to another account, without restarting it
+  /account-switch [name]      move this session to another account, without restarting it,
+                              also while Claude is working
   /accounts                   every account, and how much limit each has left
   /account-map [name|--off]   always use an account in this project
   /account-global [name|--off]  the account for every project without a mapping
@@ -6562,9 +7056,10 @@ account. `command claude` always skips cca.
 
 History, /resume and memory are shared, so /account-switch (or `claude @other
 -c` from a terminal) carries a conversation on to another account. On Linux the
-session goes on as the other account without restarting; elsewhere, and for
-your default account, it closes and reopens there. Either way Claude Code asks
-once before the conversation moves: choose "Copy to <account> and continue".
+session goes on as the other account without restarting, in the middle of work
+too; elsewhere, and for your default account, it closes and reopens there. Claude
+Code asks, twice, before the conversation moves: choose "Copy to <account> and
+continue", then "Continue", or turn that off with `cca question --off`.
 CCA_SEATS=0 makes every switch reopen the session.
 
 A sign-in lasts about a month, and renewing it takes a code from the account's
@@ -6595,8 +7090,8 @@ def main(argv):
             start_keeper()
     except OSError:
         pass
-    if not argv:
-        return cmd_pick(argv)
+    if cmd.startswith("-") or not argv:   # `cca -r`: an account first, then Claude with those options
+        return cmd_pick(rest if cmd == "--" else argv) or 0
     table = {
         "run": cmd_run, "add": cmd_add, "login": cmd_login, "token": cmd_token,
         "ls": cmd_ls, "list": cmd_ls, "status": cmd_ls, "map": cmd_map, "unmap": cmd_unmap,
@@ -6604,6 +7099,7 @@ def main(argv):
         "browser": cmd_browser, "doctor": cmd_doctor, "rm": cmd_rm, "remove": cmd_rm,
         "reset-settings": cmd_reset_settings, "setup-shell": cmd_setup_shell, "shell-init": cmd_shell_init,
         "slash": cmd_slash, "carry-on": cmd_carry_on, "usage": cmd_usage, "keep": cmd_keep,
+        "effort": cmd_effort, "question": cmd_question,
     }
     if cmd in table:
         return table[cmd](rest) or 0

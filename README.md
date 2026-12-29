@@ -7,7 +7,7 @@ from one account to another without logging out.**
 ![Python 3.9+, standard library only](https://img.shields.io/badge/python-3.9%2B%20stdlib-informational)
 ![Linux · macOS · Windows](https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey)
 [![tests](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml/badge.svg)](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml)
-![Tests: 196](https://img.shields.io/badge/tests-196%20passing-brightgreen)
+![Tests: 211](https://img.shields.io/badge/tests-211%20passing-brightgreen)
 
 ![/account-switch moves a running conversation from acme to globex: same history, other account](docs/img/switch.webp)
 
@@ -27,8 +27,8 @@ place. `cca` fixes that:
 - **`/account-switch` keeps the conversation, and the session.** Inside
   Claude, switch to another account and the same session goes on there, with
   its full history, like `/effort`: nothing restarts (on Linux; elsewhere it
-  reopens in about 1.5 seconds). Handy when one account hits its limit
-  mid-task.
+  reopens in about 1.5 seconds). It works while Claude is working too, and when
+  a limit has stopped the work, Claude carries on by itself on the new account.
 - **The right account per folder.** `cca map acme ~/work/acme` means plain
   `claude` in that folder always uses acme. Everywhere else nothing changes.
 - **Accounts side by side.** Sessions on different accounts run at the same
@@ -57,7 +57,7 @@ its own `CLAUDE_CONFIG_DIR` and shares the rest:
 | Continue the same conversation on another account | no | yes, `/account-switch` |
 | History, `/resume`, memory, settings, plugins | per account or swapped | shared |
 | Account chosen by folder | rarely | `cca map` |
-| Switch from inside Claude | no | / commands, even at a limit |
+| Switch from inside Claude | no | / commands, while it works and at a limit |
 | Risk of a swap logging an account out | yes | none: nothing is swapped |
 
 ## Install
@@ -117,9 +117,12 @@ acme` renews both with one code.
 | Claude in a mapped client folder | `claude` |
 | Another account, just this once | `claude @acme` |
 | To pick with the arrow keys | `cca` (or `claude @`) |
+| To pick an account, then an older conversation | `cca -r` (`cca -c`: the last one; any other Claude option works too) |
 | To move this conversation to another account (say you hit a limit) | `/account-switch` inside Claude |
 | This terminal on one account, in every folder | `cca use acme`, undo with `cca use --off` |
 | One account in every folder without a mapping | `cca global acme`, undo with `cca global --off` |
+| Every session at the effort level you like | `cca effort max`, undo with `cca effort --off` |
+| No question when a conversation moves to another account | `cca question --off` ([why it asks](#claude-codes-question)) |
 | To know which account plain `claude` uses here, and why | `cca which` |
 | Every account, its limits left, and when its sign-in ends | `cca ls` (or `/accounts` inside Claude) |
 | To rename an account | `cca rename acme acme-old` |
@@ -211,8 +214,10 @@ matching accounts with their limits:
 - Output is drawn as Markdown: ✅ done, ⚠️ warnings, ❌ errors, account names
   in bold, and `/accounts` as a table with 🟢 🟡 🔴 for limits and sign-ins.
 
-They run on your computer, not through Claude. They answer at once, use none
-of your limit, and still work when the account is at its limit. The rest of
+They run on your computer, not through Claude. They answer at once, also while
+Claude is working, use none of your limit, and still work when the account is at
+its limit. (Three wait until Claude is done, since they close the session or
+move an account's folder: `/account-login`, `-add` and `-rename`.) The rest of
 cca (`cca token`, `browser`, `doctor`, `rm`, `reset-settings`) runs in a
 terminal.
 
@@ -224,15 +229,26 @@ MCP servers, `/effort` and the permission mode all stay (on Linux; see "When it
 reopens instead").
 
 ```
-✓ This session runs on 'globex' now (5h 80% · week 95% left). Nothing restarted, and every sign-in stayed with its own account.
-Claude Code checks once before a conversation moves to another account: your next message stops with "This session belongs to another account". Send it again, choose "Copy to … and continue" (Enter alone exits), then "Continue". The copy stays on this computer; the original stays with 'acme'.
+✓ This session runs on 'globex' now (5h 80% · week 95% left).
 ```
 
-**Claude Code asks once.** Since 2.1.339, Claude Code checks whose a
+**In the middle of work.** Type it while Claude is working. The step it's on
+finishes on the old account, the next one goes to the new account with the whole
+conversation, and so do agents and background commands that are still running. A
+notice says so at once; the command's own line follows when the step is done.
+(This needs Claude Code's question off, see below: with it on, the switch waits
+until Claude is done, because the question would stop the work.)
+
+**After a limit.** When an account's limit has stopped the work, switch, and
+Claude carries on where it was. Without that, Claude Code would wait for the old
+account's limit to reset ("Continuing automatically at …"; that line stays until
+you press Esc, and does nothing any more). cca sends nothing if you've typed
+something in the meantime.
+
+<a name="claude-codes-question"></a>
+**Claude Code's question.** Since 2.1.339, Claude Code checks whose a
 conversation is whenever the account under it changes, however it changes
-(`claude login` in another terminal too). Your next message stops with "This
-session belongs to another account, so nothing was sent". Send it again (↑,
-Enter) and Claude Code asks:
+(`claude login` in another terminal too), and asks before it goes on:
 
 ```
  This session belongs to another account
@@ -244,9 +260,25 @@ Enter) and Claude Code asks:
 ```
 
 Choose "Copy to … and continue" (it may say "your current account" instead of
-the email), then "Continue" (Enter alone exits). Claude Code copies the conversation to globex, on this computer (the original stays
-with acme), and sends your message. The question is Claude Code's own: nothing
-outside Claude Code can answer it.
+the email), then "Continue". Enter alone says no both times. Claude Code then
+copies the conversation, on this computer (the original stays with acme), and
+sends your message.
+
+The question is there because everything in the conversation, the files Claude
+read included, goes to the other account. If every account is yours to use and
+you've had enough of it, turn it off:
+
+```sh
+cca question --off     # cca question --on brings it back
+```
+
+That sets Claude Code's own switch for it (`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`)
+in the sessions cca starts. A conversation then just goes on, in the same file,
+and cca says so in one line when you *reopen* one that was on another
+organisation's account. Claude Code reads the switch when a session starts, so a
+session that was open before reopens itself at its first `/account-switch`, once
+(not while a command Claude started is still running in it, such as a dev
+server: then it stays open, and Claude Code asks that time).
 
 **How it works.** On Linux each session cca starts runs in a *seat*,
 `~/.claude-accounts/seats/<pid>`: a link to its account's folder, where Claude
@@ -265,12 +297,11 @@ logged in" to everything), cca puts it back before the next message goes out, on
 the account the session was on.
 
 **When it reopens instead.** Then the session closes and the same conversation
-opens as the other account in the same terminal, in about a second and a half,
-and Claude Code asks the same question there:
+opens as the other account in the same terminal, in about a second and a half
+(and Claude Code asks its question there, unless it's off):
 
 ```
 ▸ Carrying the conversation on to 'globex'.
-  Claude Code asks once before the conversation moves: choose "Copy to … and continue" (Enter alone exits), then "Continue".
 ▸ Claude account: globex · dev@globex.io · sign-in until Dec 28 · carried on from 'acme'
 ```
 
@@ -279,11 +310,13 @@ folder), an account with a 1-year token and no sign-in saved at all (Claude Code
 gets that token only when it starts), an account with a connector (MCP server) signed in, on either
 side (a session keeps those sign-ins in memory and would save them into the
 other account's folder), macOS and Windows (on macOS the sign-in is in the
-Keychain, filed under the folder), a session started before seats, and
-`CCA_SEATS=0`, which turns seats off.
+Keychain, filed under the folder), a session started before seats or before
+`cca question --off`, and `CCA_SEATS=0`, which turns seats off. While Claude is
+working, cca doesn't close a session: it says what it would take and leaves the
+work alone.
 
 With no name, Claude asks which account, the ones with the most limit left
-first:
+first and the ones that need a sign-in last:
 
 ```
  This conversation is on 'acme' (5h 0% · week 40% left). Carry it on to which account?
@@ -301,17 +334,19 @@ Good to know:
 
 - **The whole conversation goes to the new account**, the same as with
   `/login`: its next reply sends everything in the conversation to that
-  account. Claude Code's question above makes sure you agree. Where the
-  session reopens and Claude itself ran the switch (`cca switch`), cca also
-  asks you first if the companies differ, unless you have told Claude it may
-  switch on its own (`cca switch <name> --yes`). Enter is yes; with no answer
-  in a minute, it's no, and the conversation stays where it was.
-- **A switch Claude runs waits for you.** Claude Code holds the next request
-  until someone answers its question, so after `cca switch` Claude stops and
-  the conversation waits on the new account. Answer it when you're back.
+  account.
+- **If Anthropic refuses it.** Its docs say a conversation from another
+  organisation can get a 403 error. It hasn't come up in daily use here. If it
+  does, nothing is lost, and cca says which account to switch back to.
+- **Claude can switch by itself** (`cca switch <name>`), but not to another
+  organisation without your yes: Claude Code's question sees to that, or cca
+  refuses until Claude has asked you and says `--yes`. Where the session reopens,
+  cca asks in the terminal instead: Enter is yes; with no answer in a minute, it's
+  no, and the conversation stays where it was. With Claude Code's question on, a
+  switch Claude runs waits for you: Claude stops until someone answers it.
 - **A reopened session gets a first message** ("This conversation just moved
   from Claude account 'acme' to 'globex'. Carry on where you left off."), which
-  Claude Code sends once you've answered its question.
+  Claude Code sends by itself, or once you've answered its question.
   `cca switch --then "<message>"` says something more specific, and
   `--then ""` sends nothing.
 - **A reopened conversation keeps its permission mode** (auto mode, say),
@@ -362,23 +397,23 @@ started from a terminal with cca's shell setup (`claude`, `claude @name` or
 `cca`). Anywhere else, like an IDE or `command claude`, the command tells you
 what to type instead: `/exit`, then `claude @globex --resume <id>`.
 
-### Two ways in, in case a client's policy blocks one
+### Where the / commands come from
 
-1. **cca's mod** (a small plugin): loaded into every session cca starts. It
-   answers the commands without Claude, and shows the account question above.
-2. **Command files** in `~/.claude/commands`: for sessions cca didn't start,
-   or a client organisation that turns plugins off. Each runs `cca slash …`
-   through a `!` shell line. `/account-switch` works the same this way,
-   except that with no name it goes straight to the terminal picker. The
-   others hand their output to Claude to show you, so at a limit use
-   `! cca ls` for the list.
+**cca's mod** (a small plugin) is loaded into every session cca starts. It
+answers the commands without Claude, shows the lists, and lets them run while
+Claude works.
 
-If a client's policy also blocks the command files' shell lines, type
-`! cca switch globex` at the prompt, or `/exit` and `claude @globex -c`.
+Two cases leave the mod out. Where a client's policy turns plugins off,
+`! cca ls` shows the accounts and `! cca switch globex --yes` switches. In a
+session cca didn't start (an IDE, `command claude`), cca can't switch: `/exit`,
+then `claude @globex -c`.
 
-The command files are only written where you have none of your own: a
-`~/.claude/commands/accounts.md` you wrote stays yours. cca keeps its own up
-to date, and `cca setup-shell --remove` deletes them.
+If a new Claude Code ever stops loading the mod, cca notices when the next
+session starts and puts **command files** in `~/.claude/commands` instead. They
+do the same through Claude: a switch waits until it's done, and at a limit only
+`/account-switch` works. They go again once the mod loads. A file of your own
+with one of those names always stays yours, and `cca setup-shell --remove`
+deletes cca's.
 
 ### Limits left
 
@@ -493,8 +528,11 @@ What to know before you make one:
   Code gets it through `CLAUDE_CODE_OAUTH_TOKEN` there and doesn't know the plan,
   so it may start on another model than you're used to: `/model` sets yours.
 
-An account with no token: `cca ls` shows when its sign-in ends, cca warns a week
-ahead, and starting it after that offers to sign in on the spot.
+An account with no token: `cca ls` shows when its sign-in ends, and starting it
+after that offers to sign in on the spot. You hear about it before that: a week,
+3 days, a day and 3 hours ahead, the session you're typing in says so, once, for
+every account and not just its own. The same goes for a token whose year is
+ending (a month, a week and a day ahead).
 
 ## What's shared and what isn't
 
@@ -519,7 +557,8 @@ its name changes, `~/.claude` stays put, and typing `default` still works.
 **Settings:** each account gets its own real `settings.json`, made from yours.
 When you change yours, every account picks the change up the next time it
 starts. Anything a session changes inside an account (`/model`, `/config`)
-stays with that account. `cca doctor` lists those changes, and
+stays with that account (for `/effort max`, which Claude Code forgets with every
+session, there's `cca effort max`). `cca doctor` lists those changes, and
 `cca reset-settings acme` drops them. The file can't be a link to yours,
 because Claude would then write an account's changes into your own settings.
 
@@ -556,7 +595,7 @@ because Claude would then write an account's changes into your own settings.
 
 ```
 ~/.claude-accounts/
-  config.json                folder mappings and the global account
+  config.json                folder mappings, the global account, `cca effort` and `cca question`
   bin/browser, bin/statusline, shell/cca.zsh, shell/cca.bash, mod/
                              helpers and the / commands' mod, rewritten whenever cca runs
   run/                       notes the shell reads to carry a conversation on (gone in seconds)
@@ -566,7 +605,10 @@ because Claude would then write an account's changes into your own settings.
                              the limits its status line showed last
   stray/                     what a session saved while its seat was missing, apart from
                              its conversation, which goes back to your history
-  cache/claude.json          whether this Claude Code takes a token saved as a sign-in
+  cache/claude.json, cache/mod.json
+                             whether this Claude Code takes a token saved as a sign-in, and
+                             whether it loads the mod
+  cache/told.json            which accounts' last days a session has already mentioned
   accounts/<name>/
     account.json             email, organisation, plan, token dates (no secrets)
     claude/                  the account's Claude config folder (CLAUDE_CONFIG_DIR)
@@ -577,7 +619,7 @@ because Claude would then write an account's changes into your own settings.
                              Anthropic last gave them, cache/cca/limits.json as its status
                              line last saw them
 ~/.claude/commands/accounts.md, account-*.md
-                             the / commands for sessions cca didn't start
+                             only while a Claude Code doesn't load the mod: the / commands
 ```
 
 ## After a Claude Code upgrade
@@ -624,9 +666,16 @@ are what cca relies on:
     link works like the folder it points at.
   - It renews a sign-in under `<config>/.oauth_refresh.lock` (a folder, with
     `.oauth_refresh.lock.owner`) and saves it under `.storage-write.lock`.
-  - After the account under a session changes, the next message is held and
-    the one after asks "Copy to <account> and continue", which copies the
-    conversation and sends it on the new account in the same session.
+  - After the account under a session changes, the next message asks "Copy to
+    <account> and continue", which copies the conversation and sends it on the
+    new account in the same session. `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`, set
+    when the session starts, turns that off, and the conversation goes on in the
+    same file with a `credential_org` line for the new organisation.
+  - A request on the new account that refers to the old account's side of the
+    conversation gets a 404 (`thread_not_found`), and Claude Code sends it again
+    in full by itself.
+  - A turn that a limit stops reaches the mod as `classic.StopFailure` with
+    `rate_limit`, and `turn.start` and `turn.complete` say whether Claude works.
   - The mod's `prompt.submit` and `turn.start` hooks run before Claude Code
     reads the sign-in, so a seat put back there is in time.
   - After a switch, Claude Code runs the status line again with the next reply.
@@ -635,8 +684,10 @@ are what cca relies on:
 - For the / commands:
   - Plugin folders load from `CLAUDE_CODE_PLUGIN_DIRS`. The mod's commands
     are registered with `$.command.register` and answered by a `command.run`
-    hook without Claude. `claude plugin validate` passes on
-    `~/.claude-accounts/mod`, which `cca doctor` checks.
+    hook without Claude, and `immediate: true` has them run while Claude works. A
+    command file of the same name would be taken first. `claude plugin validate`
+    passes on `~/.claude-accounts/mod`: cca asks each new version once, and `cca
+    doctor` every time.
   - Hooks and `!` lines see `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID`.
   - A session that gets SIGTERM saves the conversation, puts the terminal back
     as it was, and exits.
@@ -654,7 +705,7 @@ are what cca relies on:
 python3 -m unittest discover -s tests -v
 ```
 
-196 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
+211 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
 browsers, in a throwaway home folder. They don't use the network or touch your
 real setup.
 
@@ -666,13 +717,14 @@ terminal. Nothing in them is a real account or a real conversation.
 
 ## Status
 
-- In daily use with eight accounts across several organisations, on Linux
+- In daily use with nine accounts across several organisations, on Linux
   with Claude Code 2.1.35x.
 - `tests/smoke_real_claude.py` drives the real Claude Code in a sandbox with
   no real credentials: sign-in and token links open in the account's own
-  profile, `/accounts` and `/account-switch` work through both the mod and the
-  command files, the conversation reopens on the other account, and the
-  folder's trust comes along. Run it after a Claude Code upgrade.
+  profile, `/accounts` and `/account-switch` work through the mod, and through
+  the command files where the mod is refused, the conversation carries on on the
+  other account, and the folder's trust comes along. Run it after a Claude Code
+  upgrade.
 - macOS and Windows: the unit tests pass on both in CI (`tests/test_portable.py`
   runs the same on all three systems). Daily use so far is on Linux, so
   reports from Mac and Windows users are very welcome.
@@ -692,8 +744,9 @@ word before using it. The rest is Claude Code talking to Anthropic as it always
 does.
 
 **Will it touch my own `~/.claude`?** Your default account is left exactly as
-it is. cca adds its / command files to `~/.claude/commands` (removed again by
-`cca setup-shell --remove`) and nothing else.
+it is. Only if your Claude Code doesn't load cca's mod does cca add its / command
+files to `~/.claude/commands` (removed again by `cca setup-shell --remove`), and
+nothing else.
 
 **How do I undo everything?** `cca setup-shell --remove`, then delete
 `~/.claude-accounts` and the `cca` link.

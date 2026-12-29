@@ -550,6 +550,95 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("your default account", r.stderr)
 
+    def test_every_session_starts_at_the_effort_you_set(self):
+        sb = self.sb
+        sb.add()
+
+        def starts(*args, **env):
+            r = sb.run(*args, **env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return sb.records("session")[-1]["args"]
+        self.assertEqual(starts("acme"), [])
+        self.assertIn("Claude Code's own effort level", sb.run("effort").stderr)
+        self.assertEqual(sb.run("effort", "max").returncode, 0)
+        self.assertIn("starts at max effort", sb.run("effort").stderr)
+        self.assertEqual(starts("acme"), ["--effort", "max"])
+        self.assertEqual(starts("acme", "-c"), ["--effort", "max", "-c"])
+        self.assertEqual(starts("acme", "fix the login page"), ["--effort", "max", "fix the login page"])
+        self.assertEqual(starts("run", "--auto", "--", "-r"), ["--effort", "max", "-r"])   # your default account too
+        self.assertIsNone(sb.records("session")[-1]["env"]["CCA_ACCOUNT"])
+        # one you name wins, and what isn't a conversation someone types in stays as it is
+        for args in ["--effort", "low"], ["--effort=low"], ["mcp", "list"], ["--version"]:
+            self.assertEqual(starts("acme", *args), args)
+        self.assertEqual(starts("acme", CLAUDE_CODE_EFFORT_LEVEL="high"), [])
+        r = sb.run("effort", "huge")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("low|medium|high|xhigh|max", r.stderr)
+        self.assertIn("Sessions start at max effort", sb.run("doctor").stderr)
+        sb.run("effort", "--off")
+        self.assertEqual(starts("acme"), [])
+
+    def test_claude_codes_question_about_another_account_can_be_off(self):
+        sb = self.sb
+        sb.add()
+        var = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+
+        def has(*args):
+            self.assertEqual(sb.run(*args).returncode, 0)
+            return sb.records("session")[-1]["env"][var]
+        self.assertIsNone(has("acme"))   # it's Claude Code's own, so it stays until you say so
+        self.assertIn("Claude Code asks before", sb.run("question").stderr)
+        self.assertIn("no longer asks", sb.run("question", "--off").stderr)
+        self.assertEqual((has("acme"), has("run", "--auto")), ("1", "1"))   # your default account too
+        self.assertIn("doesn't ask before", sb.run("question").stderr)
+        self.assertIn("doesn't ask before", sb.run("doctor").stderr)
+        self.assertIn("asks again", sb.run("question", "--on").stderr)
+        self.assertIsNone(has("acme"))
+        self.assertNotEqual(sb.run("question", "maybe").returncode, 0)
+
+    def test_a_conversation_from_another_account_is_named_when_its_reopened(self):
+        # with Claude Code's question off, cca says whose the conversation was
+        sb, sid = self.sb, "0f0e7a3c-1111-2222-3333-444455556666"
+        for n, org in ("acme", "org-a"), ("globex", "org-g"), ("sister", "org-a"):
+            sb.add(n, f"dev@{n}.test")
+            p = sb.acct(n) / "claude" / ".claude.json"
+            g = json.loads(p.read_text())
+            g["oauthAccount"]["organizationUuid"] = org
+            p.write_text(json.dumps(g))
+        talk = sb.default / "projects" / "-work-p" / f"{sid}.jsonl"
+        talk.parent.mkdir(parents=True, exist_ok=True)
+
+        def wrote(*orgs):   # as Claude Code notes it: whose it was at first, then each other one it went to
+            rows = [{"type": "session-owner", "organizationUuid": orgs[0]}] + [
+                {"type": "attachment", "attachment": {"type": "credential_org", "organizationUuid": o}} for o in orgs[1:]]
+            rows.append({"type": "user", "message": {"content": '"type":"credential_org","organizationUuid":"org-x"'}})
+            talk.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+
+        was = []
+
+        def moved(name, off="1", **env):
+            r = sb.run("keep", "--session", "--opened", sid, CLAUDE_CONFIG_DIR=str(sb.acct(name) / "claude"),
+                       CLAUDE_CODE_SESSION_ID=sid, CLAUDE_PID="1", CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=off, **env)
+            was[:] = [json.loads(r.stdout).get("was")]   # where the mod sends someone back whom Anthropic refuses
+            return json.loads(r.stdout).get("moved")
+        wrote("org-a")
+        self.assertEqual(moved("globex"), "This conversation was on 'acme' until now. Your next message sends it to "
+                                          "'globex'. To go on on 'acme': /account-switch acme")
+        self.assertEqual(was, ["acme"])
+        self.assertIsNone(moved("acme"))
+        self.assertEqual(was, [None])
+        self.assertIsNone(moved("sister"))   # the same organisation
+        self.assertIsNone(moved("globex", off="0"))   # Claude Code asks about it itself
+        self.assertIsNone(moved("globex", CCA_CARRIED=sid))   # someone has just moved it here
+        wrote("org-a", "org-g")
+        self.assertIsNone(moved("globex"))
+        self.assertIn("was on 'globex' until now", moved("acme"))
+        wrote("org-a", "org-gone")
+        self.assertIn("This conversation was on another account until now.", moved("acme"))
+        self.assertEqual(was, [None])   # (nowhere cca can send them)
+        talk.write_text("")
+        self.assertIsNone(moved("acme"))
+
     def test_settings_follow_yours_and_keep_the_accounts_own_changes(self):
         sb = self.sb
         sb.add()
@@ -565,7 +654,7 @@ class CliTests(unittest.TestCase):
         s = json.loads(acc.read_text())
         self.assertEqual((s["model"], s["theme"], s["newKey"]), ("sonnet", "light", 1))
         r = sb.run("doctor")
-        self.assertIn("keeps its own settings for model", r.stderr)
+        self.assertIn("acme: settings of its own (model). To drop them: cca reset-settings acme", r.stderr)
         r = sb.run("reset-settings", "acme")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(acc.read_text())["model"], "opus")
@@ -1125,6 +1214,18 @@ claude --three
         s = self.sb.records("session")[-1]
         self.assertEqual((s["env"]["CCA_ACCOUNT"], s["args"]), ("acme", ["--resume"]))
 
+    def test_options_alone_ask_for_the_account_first(self):
+        # `cca -r`: which account, then Claude's own list of conversations
+        for args, key, starts in (("-r",), "\r", ["-r"]), (("-r",), "r", ["-r"]), (("-c",), "\r", ["-c"]), (
+                ("--model", "x"), "c", ["--continue", "--model", "x"]), (("--", "--resume=abc"), "\r", ["--resume=abc"]):
+            code, out = self.pick([("quit", "2"), ("quit", key)], *args)
+            self.assertEqual(code, 0, out)
+            s = self.sb.records("session")[-1]
+            self.assertEqual((s["env"]["CCA_ACCOUNT"], s["args"]), ("acme", starts))
+        r = self.sb.run("-r")   # nobody there to choose: it says how to name the account instead
+        self.assertIn("Choosing an account needs a terminal. Start one directly: cca <name>", r.stderr)
+        self.assertNotIn("Did you mean", r.stderr)
+
     def test_picker_sign_in_then_back_to_the_list(self):
         logins = len(self.sb.records("login"))
         code, out = self.pick([("quit", "2"), ("quit", "l"), ("Make a 1-year token now?", "n\n"),
@@ -1382,6 +1483,51 @@ class TakeoverTests(unittest.TestCase):
                       CLAUDE_CODE_SESSION_ID="11111111-2222-4333-8444-555555555555", CLAUDE_PID="1", **env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
+
+    def ending(self):
+        """What an open session says when someone types: accounts that stop soon."""
+        due = self.keep("--session").get("due", False)
+        note = self.keep("--ending").get("note", "")
+        self.assertEqual(due, bool(note))
+        self.assertNotIn("due", self.keep("--session"))   # said once, in one session
+        self.assertEqual(self.keep("--ending"), {})
+        return note
+
+    def test_an_account_that_stops_soon_is_named_once_each_time(self):
+        self.account("acme", days=20, token=None)
+        self.account("globex", days=8, token=None)
+        told = self.sb.home / ".claude-accounts" / "cache" / "told.json"
+
+        def passes(days):   # the end stays where it is and comes closer, and so does what cca noted about it
+            self.edit(lambda d: d["claudeAiOauth"].update(
+                refreshTokenExpiresAt=d["claudeAiOauth"]["refreshTokenExpiresAt"] - int(days * 86400 * 1000)), "globex")
+            if told.exists():
+                noted = json.loads(told.read_text())
+                noted["globex"][0] -= int(days * 86400)
+                told.write_text(json.dumps(noted))
+        self.assertEqual(self.ending(), "")
+        passes(1.5)   # 6.5 days to go
+        note = self.ending()
+        self.assertIn("'globex' stops in ", note)
+        self.assertIn("its sign-in ends, and no 1-year token follows it. One sign-in settles it for a year: "
+                      "/account-login globex", note)
+        passes(1)
+        self.assertEqual(self.ending(), "")
+        for days in 3, 1.6, 0.8:   # again with 3 days, 1 day and 3 hours to go
+            passes(days)
+            self.assertIn("'globex' stops ", self.ending(), days)
+        self.edit(lambda d: d["claudeAiOauth"].update(refreshTokenExpiresAt=int((time.time() + 28 * 86400) * 1000)), "globex")
+        self.assertEqual(self.ending(), "")   # renewed: nothing to say, and next month it starts over
+        passes(22)
+        self.assertIn("'globex' stops ", self.ending())
+
+    def test_a_token_ending_its_year_is_named_and_one_behind_a_sign_in_is_enough(self):
+        self.account("acme", days=20, token=None)
+        self.account("globex", days=2, expires=time.time() + 200 * 86400)   # its token takes over: nobody has to do a thing
+        self.assertEqual(self.ending(), "")
+        self.account("initech", days=0, expires=time.time() + 20 * 86400)
+        self.assertIn("'initech' stops in 20 days", self.ending())
+        self.assertNotIn("sign-in ends", self.ending() or "")
 
     def test_the_token_takes_over_before_the_sign_in_ends(self):
         a = self.account(verified=False)
@@ -2079,6 +2225,8 @@ class DaysLeftTests(unittest.TestCase):
         self.assertEqual(m._left(li["expires"]), "28 days left")
         soon = time.time() + 5.5 * 3600
         self.assertEqual((m._left(soon), m._left(soon, short=True)), ("5 h left", "5h"))
+        soon = time.time() + 25.5 * 60
+        self.assertEqual((m._left(soon), m._left(soon, short=True)), ("25 min left", "25m"))
 
 
 class TrustTests(unittest.TestCase):
@@ -2566,6 +2714,14 @@ class CarryOnTests(unittest.TestCase):
         self.assertEqual([o["value"] for o in ask["options"]], ["globex", "default"])
         self.assertIn("5h 80% · week 30% left", ask["options"][0]["label"])
         self.assertEqual(ask["then"], ["slash", "account-switch", "--raw"])
+        # one that needs a sign-in first comes last, whatever it has left; where you renew one, it's on top
+        p = sb.acct("globex") / "claude" / ".credentials.json"
+        d = json.loads(p.read_text())
+        d["claudeAiOauth"].update(accessToken="", refreshToken="")
+        p.write_text(json.dumps(d))
+        for cmd, order in ("account-switch", ["default", "globex"]), ("account-login", ["acme", "globex"]):
+            ask = json.loads(sb.run("slash", cmd, CCA_ASK="1", **env).stdout)["ask"]
+            self.assertEqual([o["value"] for o in ask["options"]][:2], order)
         sb.run("rm", "globex", "--yes")
         ask = json.loads(sb.run("slash", "account-switch", CCA_ASK="1", **env).stdout)["ask"]
         self.assertEqual([o["value"] for o in ask["options"]], ["default", "--all-accounts"])
@@ -2674,30 +2830,69 @@ class CarryOnTests(unittest.TestCase):
         sb.run("ls")
         self.assertFalse(os.path.lexists(sb.cca_home / "accounts" / "globex"))  # gone once it ended
 
-    def test_command_files_and_the_mod(self):
+    def test_the_mod_answers_the_commands_and_files_stand_in(self):
         sb = self.sb
         cmds = sb.default / "commands"
-        names = sorted(p.stem for p in cmds.glob("*.md"))
-        self.assertEqual(names, sorted(["accounts", "account-switch", "account-map", "account-global",
-                                        "account-use", "account-login", "account-add", "account-rename"]))
-        md = (cmds / "account-map.md").read_text()
-        self.assertIn('argument-hint: "[account | --off]"', md)
-        self.assertIn("disable-model-invocation: true", md)
-        self.assertIn("!`cca slash account-map $ARGUMENTS`", md)
-        # a file of yours is never touched, an old one of cca's is brought up to date
-        (cmds / "accounts.md").write_text("my own\n")
-        (cmds / "account-use.md").write_text("old\n" + load_module().SLASH_MARK + "\n")
-        sb.run("which")
-        self.assertEqual((cmds / "accounts.md").read_text(), "my own\n")
-        self.assertIn("!`cca slash account-use", (cmds / "account-use.md").read_text())
-        r = sb.run("setup-shell", "--remove")
-        self.assertEqual(sorted(p.stem for p in cmds.glob("*.md")), ["accounts"])
-        sb.run("which")
-        self.assertEqual(sorted(p.stem for p in cmds.glob("*.md")), ["accounts"])  # stays off
+        mark = load_module().SLASH_MARK
+        names = sorted(["accounts", "account-switch", "account-map", "account-global",
+                        "account-use", "account-login", "account-add", "account-rename"])
+
+        def there():
+            return sorted(p.stem for p in cmds.glob("*.md"))
+        self.assertEqual(there(), [])   # setup-shell saw that this Claude Code loads the mod
         ts = (sb.cca_home / "mod" / "hooks" / "register.ts").read_text()
         self.assertIn(json.dumps(os.path.realpath(CCA)), ts)
         for n in names:
             self.assertIn(f'"name": "{n}"', ts)
+        self.assertNotRegex(ts, r"__[A-Z_]+__")   # every blank is filled in
+        self.assertNotRegex(ts, r"\b(?:const|let|var|function) (?:on|next|\$)\b")   # Claude Code refuses these names
+        # the files an older cca wrote go, since Claude Code would take those first and make them wait. Yours stay
+        cmds.mkdir(exist_ok=True)
+        (cmds / "accounts.md").write_text("my own\n")
+        (cmds / "account-use.md").write_text("old\n" + mark + "\n")
+        sb.run("which")
+        self.assertEqual((there(), (cmds / "accounts.md").read_text()), (["accounts"], "my own\n"))
+        # a Claude Code that refuses the mod gets the files, and they're kept up to date
+        r = sb.run("doctor", FAKE_MOD_ERROR="modules../register.ts: no event is called that")
+        self.assertIn("doesn't load in this Claude Code (modules../register.ts: no event is called that)", r.stderr)
+        self.assertEqual((there(), (cmds / "accounts.md").read_text()), (names, "my own\n"))
+        md = (cmds / "account-map.md").read_text()
+        self.assertIn('argument-hint: "[account | --off]"', md)
+        self.assertIn("disable-model-invocation: true", md)
+        self.assertIn("!`cca slash account-map $ARGUMENTS`", md)
+        (cmds / "account-use.md").write_text("old\n" + mark + "\n")
+        sb.run("which")
+        self.assertIn("!`cca slash account-use", (cmds / "account-use.md").read_text())
+        sb.run("keep", "--session")   # a session that's still open with the mod doesn't take them away again
+        self.assertEqual(there(), names)
+        # the next Claude Code loads it: seen when a session starts, in the background
+        sb.run("keep", "--mod")
+        self.assertEqual(there(), ["accounts"])
+        r = sb.run("setup-shell", "--remove")
+        sb.run("doctor", FAKE_MOD_ERROR="no")
+        self.assertEqual(there(), ["accounts"])  # stays off
+
+    def test_the_mod_clears_an_older_ccas_files_in_an_open_session(self):
+        cmds = self.sb.default / "commands"
+        cmds.mkdir(exist_ok=True)
+        (cmds / "account-use.md").write_text("old\n" + load_module().SLASH_MARK + "\n")
+        (self.sb.cca_home / "cache" / "mod.json").unlink()   # this Claude Code hasn't been asked yet
+        self.sb.run("keep", "--session")   # what the mod runs as it loads
+        self.assertFalse((cmds / "account-use.md").exists())
+
+    def test_a_new_claude_code_is_asked_about_the_mod_in_the_background(self):
+        seen = self.sb.cca_home / "cache" / "mod.json"
+        seen.unlink()
+        asked = len(self.sb.records("validate"))
+        self.sb.run("acme", CCA_OFFLINE="0")
+        end = time.time() + 20
+        while time.time() < end and not seen.exists():
+            time.sleep(0.1)
+        self.assertTrue(json.loads(seen.read_text())["loads"])
+        self.assertEqual(len(self.sb.records("validate")), asked + 1)
+        self.sb.run("run", "acme", CCA_OFFLINE="0")   # and not again
+        time.sleep(0.5)
+        self.assertEqual(len(self.sb.records("validate")), asked + 1)
 
 
 class SeatTests(unittest.TestCase):
@@ -2708,6 +2903,7 @@ class SeatTests(unittest.TestCase):
     trust = CarryOnTests.trust
     zsh = CarryOnTests.zsh
     ran = CarryOnTests.ran
+    moved = staticmethod(CarryOnTests.moved)
     tearDown = CarryOnTests.tearDown
 
     def setUp(self):
@@ -2854,7 +3050,8 @@ class SeatTests(unittest.TestCase):
         ran = self.ran()
         self.assertEqual(len(self.sb.records("session")), 1, ran)   # nothing closed or reopened
         self.assertIn("This session runs on 'globex' now", ran)
-        self.assertIn('choose "Copy to … and continue" (Enter alone exits), then "Continue"', ran)
+        self.assertIn("With your next message Claude Code asks about the other account, twice.", ran)
+        self.assertIn('choose "Copy to … and continue", then "Continue". To stop it asking: `cca question --off`', ran)
         self.assertIn(f"now: {self.globex}", ran)
         row = next(l for l in ran.splitlines() if " globex " in f" {l} " and "@" in l)
         self.assertIn(" 1 ", f" {row} ")   # the session counts for the account it's on now
@@ -2863,6 +3060,83 @@ class SeatTests(unittest.TestCase):
             self.assertEqual([x.name for x in p.iterdir() if "lock" in x.name], [])
             self.assertFalse((p.parent / "claude.lock").exists())
         self.assertEqual(list((self.sb.cca_home / "run").glob("*.json")), [])   # no reopening
+
+    def test_with_the_question_off_a_switch_just_carries_on(self):
+        self.sb.run("question", "--off")
+        self.switch("cca switch globex --yes")
+        (s,) = self.sb.records("session")
+        self.assertEqual(s["env"]["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"], "1")
+        self.assertIn(f"now: {self.globex}", self.ran())
+        self.assertIn("This session runs on 'globex' now", self.ran())
+        self.assertNotIn("asks", self.ran())
+
+    def test_with_the_question_off_claude_needs_your_yes_for_another_organisation(self):
+        # what someone types themselves (/account-switch) is their yes; `cca switch` may be Claude's own idea
+        self.sb.run("question", "--off")
+        for name, org in ("acme", "Acme Inc"), ("globex", "Globex"):
+            p = self.sb.acct(name) / "claude" / ".claude.json"
+            g = json.loads(p.read_text())
+            g["oauthAccount"]["organizationName"] = org
+            p.write_text(json.dumps(g))
+        self.switch("cca switch globex; echo; cca slash account-switch globex")
+        self.assertIn("'globex' belongs to another organisation (Globex), and everything in this conversation would go "
+                      "there. Ask the person first, then: cca switch globex --yes", self.ran())
+        self.assertEqual(self.ran().count("This session runs on"), 1)   # the second one did it
+        self.assertIn(f"now: {self.globex}", self.ran())
+        self.once.unlink()
+        self.switch("cca switch globex --yes")
+        self.assertIn(f"now: {self.globex}", self.ran())
+
+    def test_a_session_from_before_the_question_was_off_reopens_once(self):
+        # Claude Code reads its switch when it starts: this session would still ask, twice
+        self.switch("cca question --off; cca switch globex --yes")
+        a, b = self.sb.records("session")
+        self.assertEqual((a["env"]["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"], b["env"]["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"]),
+                         (None, "1"))
+        self.assertEqual((b["env"]["CCA_ACCOUNT"], b["args"]), ("globex", ["--resume", a["sid"], self.moved()]))
+        self.assertEqual(b["env"]["CCA_CARRIED"], a["sid"])
+        self.assertIn("it started before you turned off Claude Code's question", self.ran())
+        self.assertNotIn("asks about the other account", self.ran())
+
+    def test_a_session_from_before_stays_open_for_a_command_in_the_background(self):
+        # reopening it would end the dev server Claude started there
+        self.switch("cca question --off; cca switch globex --yes", FAKE_BACKGROUND="1")
+        self.assertEqual(len(self.sb.records("session")), 1)
+        self.assertIn(f"now: {self.globex}", self.ran())
+        self.assertIn("asks about the other account, twice", self.ran())
+        self.assertIn("cca keeps it open for the command that's still running in it: /exit, then claude -c, goes on "
+                      "without it.", self.ran().replace("`", ""))
+
+    def test_a_session_from_before_that_cant_reopen_says_what_to_expect(self):
+        self.switch("cca question --off; CCA_SHELL= cca switch globex --yes")
+        self.assertEqual(len(self.sb.records("session")), 1)
+        self.assertIn(f"now: {self.globex}", self.ran())
+        self.assertIn("asks about the other account, twice", self.ran())
+        self.assertIn("Only here, since this session started before you turned that off", self.ran())
+
+    def test_a_switch_while_claude_works_never_closes_the_session(self):
+        self.sb.run("question", "--off")
+        self.switch("CCA_BUSY=1 cca slash account-switch globex")
+        self.assertIn("This session runs on **globex** now (limits not seen yet). Claude goes on working there.",
+                      self.ran())
+        # one that needs a sign-in first would close it: not now
+        self.once.unlink()
+        p = self.globex / ".credentials.json"
+        d = json.loads(p.read_text())
+        d["claudeAiOauth"].update(accessToken="", refreshToken="")
+        p.write_text(json.dumps(d))
+        for args in ("globex", "--all-accounts"):
+            self.switch(f"CCA_BUSY=1 cca slash account-switch {args}")
+            self.assertIn("Claude is still working, so nothing changed.", self.ran())
+            self.assertIn(f"now: {self.acme}", self.ran())
+            self.assertEqual(self.ran().count("**globex** needs a sign-in first, and that closes"), args == "globex")
+            self.once.unlink()
+        self.assertEqual(len(self.sb.records("session")), 3)   # each stayed open
+
+    def test_a_switch_after_a_limit_says_claude_carries_on(self):
+        self.sb.run("question", "--off")
+        self.switch("CCA_LIMITED=1 cca slash account-switch globex")
+        self.assertIn("Claude carries on there by itself. The line about the limit is **acme**'s: Esc clears it.", self.ran())
 
     def test_account_switch_in_the_session_does_the_same(self):
         self.switch("cca slash account-switch globex")
@@ -2903,7 +3177,8 @@ class SeatTests(unittest.TestCase):
         self.assertEqual((a, b, b_sid), ("acme", "globex", sid))
         self.assertIn("reopens instead of switching in place: 'globex' has connectors signed in (plugin:x:slack)",
                       self.ran())
-        self.assertIn('choose "Copy to … and continue" (Enter alone exits)', out)
+        self.assertIn('Claude Code asks about the other account, twice. Enter alone says no both times: choose "Copy to',
+                      out)
 
     def with_a_token(self):
         """initech: its sign-in has ended, and it has a 1-year token that works."""

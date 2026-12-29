@@ -13,6 +13,7 @@ lines in $FAKE_LOG, and imitates:
                        as the sign-in, and answers in stream-json when asked to, with the plan limits.
                        $FAKE_ANSWER: "limit" (accepted, at its weekly limit) or "offline".
                        $FAKE_IGNORES_SAVED_TOKEN: a version that takes a saved sign-in only with a refresh token
+  plugin validate      takes cca's mod, or refuses it with $FAKE_MOD_ERROR
   anything else        an interactive session (sleeps $FAKE_SESSION_SLEEP). Its
                        session id is --resume's, or a new one. With
                        $FAKE_TRANSCRIPT it saves a line of conversation under
@@ -20,7 +21,8 @@ lines in $FAKE_LOG, and imitates:
                        session (marker file $FAKE_RUN_ONCE) runs that shell
                        command the way a slash command or the Bash tool would,
                        with CLAUDE_PID and CLAUDE_CODE_SESSION_ID set, then
-                       waits $FAKE_AFTER_RUN seconds to be closed.
+                       waits $FAKE_AFTER_RUN seconds to be closed. With
+                       $FAKE_BACKGROUND, a command of Claude's runs in the background.
 """
 import json
 import os
@@ -38,7 +40,8 @@ creds_path = os.path.join(cfg, ".credentials.json")
 KEYS = ("CLAUDE_CONFIG_DIR", "BROWSER", "CCA_ACCOUNT", "CCA_ACCOUNT_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_API_KEY", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "KEEP_ME", "CCA_USE", "CCA_SHELL",
         "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CCA_ON_TOKEN",
-        "PLAYWRIGHT_CLI_SESSION", "PLAYWRIGHT_MCP_IDLE_TIMEOUT", "PLAYWRIGHT_MCP_CDP_TIMEOUT")
+        "PLAYWRIGHT_CLI_SESSION", "PLAYWRIGHT_MCP_IDLE_TIMEOUT", "PLAYWRIGHT_MCP_CDP_TIMEOUT",
+        "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "CCA_CARRIED")
 
 
 def record(kind, **extra):
@@ -151,6 +154,13 @@ def setup_token():
     sys.exit(0)
 
 
+if args[:2] == ["plugin", "validate"]:
+    record("validate")
+    why = os.environ.get("FAKE_MOD_ERROR")
+    print("⚠ Found 1 warning:\n\n  ❯ author: No author information provided.\n")
+    print(f"✘ Found 1 error:\n\n  ❯ {why}\n\n✘ Validation failed" if why else "✔ Validation passed with warnings")
+    sys.exit(1 if why else 0)
+
 if args[:2] == ["auth", "status"]:
     c = load(creds_path, {}).get("claudeAiOauth") or {}
     oa = load(global_json, {}).get("oauthAccount") or {}
@@ -238,8 +248,12 @@ once = os.environ.get("FAKE_RUN_ONCE")
 if os.environ.get("FAKE_RUN") and once and not os.path.exists(once):
     open(once, "w").close()
     env = dict(os.environ, CLAUDE_PID=str(os.getpid()), CLAUDE_CODE_SESSION_ID=sid, CLAUDECODE="1")
+    dev = subprocess.Popen(["/bin/sh", "-c", "sleep 30; : ~/.claude/shell-snapshots/snapshot-sh-1.sh"],
+                           start_new_session=True) if os.environ.get("FAKE_BACKGROUND") else None
     with open(once, "w") as out:  # the command's output, for the test to read (it may close us midway)
         subprocess.run(["/bin/sh", "-c", os.environ["FAKE_RUN"]], env=env, stdout=out, stderr=subprocess.STDOUT)
+    if dev:
+        os.killpg(dev.pid, 9)
     time.sleep(float(os.environ.get("FAKE_AFTER_RUN", "10") or 0))
     sys.exit(0)
 pause = float(os.environ.get("FAKE_SESSION_SLEEP", "0") or 0)

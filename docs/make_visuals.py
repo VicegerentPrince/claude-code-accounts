@@ -384,6 +384,7 @@ try:
     cca("map", "acme", str(work))
     cca("map", "globex", str(home / "work" / "globex-api"))
     cca("setup-shell")
+    cca("question", "--off")   # nothing here belongs to anyone: the switch just goes on
 
     OUT.mkdir(exist_ok=True)
     P = Painter(2.0)
