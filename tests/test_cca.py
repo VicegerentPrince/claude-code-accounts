@@ -28,6 +28,7 @@ import struct
 import subprocess
 import tempfile
 import termios
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -173,7 +174,8 @@ class Sandbox:
             "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TERM": "xterm-256color",
             "LANG": "C.UTF-8", "NO_COLOR": "1", "FAKE_LOG": str(self.log), "STUB_LOG": str(self.stub_log),
             "FAKE_TOKEN": TOKEN, "FAKE_VALID_TOKEN": TOKEN, "CCA_CHROME": "google-chrome",
-            "CCA_ZSHRC": str(self.home / ".zshrc"), "CCA_NO_KEYCHAIN": "1",
+            "CCA_ZSHRC": str(self.home / ".zshrc"), "CCA_NO_KEYCHAIN": "1", "CCA_OFFLINE": "1",
+            "CCA_SEATS": "0",   # SeatTests turn seats on
         }
         env.update({k: v for k, v in extra.items() if v is not None})
         return env
@@ -1192,28 +1194,88 @@ class UsageTests(unittest.TestCase):
         self.assertIsNone(self.usage("{broken"))
         self.assertIsNone(self.usage({"five_hour": {"used": -1}}))
 
-    def test_limits_come_from_the_wrapper_without_a_summit_status_line(self):
-        # cca's status-line wrapper keeps Claude Code's last update; no status line of your own needed
+    def wrapper(self, update):
+        return subprocess.run(["bash", "-c", self.m.STATUSLINE_SH], input=json.dumps(update), text=True,
+                              capture_output=True, env={**os.environ, "CCA_ACCOUNT_DIR": str(self.acct.dir),
+                                                        "CCA_ACCOUNT": "x"})
+
+    def test_limits_come_from_the_wrapper_and_keep_the_time_they_changed(self):
+        # cca's status-line wrapper keeps the limits Claude Code sends; no status line of your own needed
         self.acct.dir.mkdir(parents=True, exist_ok=True)
         (self.acct.dir / "statusline.cmd").write_text("")
-        update = {"session_id": "s", "rate_limits": {"five_hour": {"used_percentage": 12.6, "resets_at": 4000},
-                                                     "seven_day": {"used_percentage": 40, "resets_at": 9000}}}
-        r = subprocess.run(["bash", "-c", self.m.STATUSLINE_SH], input=json.dumps(update), text=True,
-                           capture_output=True, env={**os.environ, "CCA_ACCOUNT_DIR": str(self.acct.dir),
-                                                     "CCA_ACCOUNT": "x"})
+        limits = {"five_hour": {"used_percentage": 12.6, "resets_at": 4000},
+                  "seven_day": {"used_percentage": 40, "resets_at": 9000}}
+        r = self.wrapper({"session_id": "s", "model": {"id": "m"}, "rate_limits": limits, "cost": {"x": {"y": 1}}})
         self.assertIn("◆ x", r.stdout)
-        # an update without limits leaves the saved figures alone
-        subprocess.run(["bash", "-c", self.m.STATUSLINE_SH], input='{"session_id": "s"}', text=True,
-                       capture_output=True, env={**os.environ, "CCA_ACCOUNT_DIR": str(self.acct.dir)})
-        saved = self.acct.dir / "cache" / "cca" / "status.json"
-        self.assertIn("rate_limits", saved.read_text())
+        saved = self.acct.dir / "cache" / "cca" / "limits.json"
+        self.assertEqual(json.loads(saved.read_text()), limits)   # only the limits: no session details
         self.assertEqual(oct(saved.stat().st_mode & 0o777), "0o600")
         u = self.m.plan_usage(self.acct, now=1000)
         self.assertEqual(u["five_hour"], {"left": 88, "resets": 4000})
         self.assertEqual(u["seven_day"], {"left": 60, "resets": 9000})
-        # a status line's own file, when there is one, wins (it knows more)
+        self.assertEqual(u["source"], "status line")
+        # Claude Code redraws with the figures it last had: they aren't news, so their time stays
+        os.utime(saved, (500, 500))
+        self.wrapper({"session_id": "s", "rate_limits": limits})
+        self.wrapper({"session_id": "s"})   # an update without limits leaves them alone
+        self.assertEqual(saved.stat().st_mtime, 500)
+        self.assertEqual(self.m.plan_usage(self.acct, now=1000)["updated"], 500)
+        # new figures are news
+        limits["seven_day"]["used_percentage"] = 41
+        self.wrapper({"session_id": "s", "rate_limits": limits})
+        self.assertGreater(saved.stat().st_mtime, 500)
+        self.assertEqual(self.m.plan_usage(self.acct, now=1000)["seven_day"]["left"], 59)
+
+    def test_a_status_lines_own_file_is_only_the_last_resort(self):
+        # its "updated" is a redraw's time, so the wrapper's figures and live ones come first
+        self.acct.dir.mkdir(parents=True, exist_ok=True)
+        lim = self.acct.dir / "cache" / "cca" / "limits.json"
+        lim.parent.mkdir(parents=True)
+        lim.write_text(json.dumps({"seven_day": {"used_percentage": 40, "resets_at": 9000}}))
+        os.utime(lim, (800, 800))
         self.assertEqual(self.usage({"five_hour": None, "seven_day": {"used": 5, "resets_at": 9000},
-                                     "updated": 900})["seven_day"], {"left": 95, "resets": 9000})
+                                     "updated": 900})["seven_day"], {"left": 60, "resets": 9000})
+        lim.unlink()
+        self.assertEqual(self.m.plan_usage(self.acct, now=1000)["seven_day"], {"left": 95, "resets": 9000})
+
+    def test_the_newer_of_live_and_status_line_figures_wins(self):
+        d = self.acct.dir / "cache" / "cca"
+        d.mkdir(parents=True)
+        (d / "limits.json").write_text(json.dumps({"seven_day": {"used_percentage": 40, "resets_at": 9000}}))
+        os.utime(d / "limits.json", (800, 800))
+        live = {"five_hour": None, "seven_day": {"used": 100, "resets_at": 9000}, "updated": 900,
+                "checked": 950, "error": "couldn't reach Anthropic", "retry": 1100}
+        (d / "usage.json").write_text(json.dumps(live))
+        u = self.m.plan_usage(self.acct, now=1000)
+        self.assertEqual((u["seven_day"]["left"], u["source"], u["updated"]), (0, "live", 900))
+        self.assertEqual(u["error"], "couldn't reach Anthropic")
+        self.assertIn("couldn't check now: couldn't reach Anthropic", self.m.usage_details(u))
+        os.utime(d / "limits.json", (990, 990))   # a reply since then
+        u = self.m.plan_usage(self.acct, now=1000)
+        self.assertEqual((u["seven_day"]["left"], u["source"]), (60, "status line"))
+        # Anthropic saying a plan has neither limit isn't "not seen"
+        (d / "usage.json").write_text(json.dumps({"five_hour": None, "seven_day": None, "updated": 999}))
+        u = self.m.plan_usage(self.acct, now=1000)
+        self.assertEqual(self.m.usage_text(u), "no 5-hour or weekly limit")
+        self.assertEqual(self.m.usage_rank(u), 100)
+
+    def test_cca_1_0s_status_file_becomes_just_its_limits(self):
+        d = self.acct.dir / "cache" / "cca"
+        d.mkdir(parents=True)
+        (d / "status.json").write_text(json.dumps({"session_name": "private", "cwd": "/work",
+                                                   "rate_limits": {"seven_day": {"used_percentage": 30}}}))
+        os.utime(d / "status.json", (700, 700))
+        u = self.m.plan_usage(self.acct, now=1000)
+        self.assertEqual((u["seven_day"]["left"], u["updated"]), (70, 700))
+        self.assertFalse((d / "status.json").exists())
+        self.assertEqual(json.loads((d / "limits.json").read_text()), {"seven_day": {"used_percentage": 30}})
+
+    def test_iso_times(self):
+        self.assertEqual(self.m._iso_ts("2026-12-14T08:00:00.342713+00:00"), 1797235200)
+        self.assertEqual(self.m._iso_ts("2026-12-14T13:00:00+05:00"), 1797235200)
+        self.assertEqual(self.m._iso_ts("2026-12-14T08:00:00Z"), 1797235200)
+        self.assertIsNone(self.m._iso_ts(None))
+        self.assertIsNone(self.m._iso_ts("soon"))
 
     def test_text_names_both_windows_and_the_age(self):
         u = {"five_hour": {"left": 9, "resets": None}, "seven_day": {"left": 95, "resets": None},
@@ -1221,6 +1283,198 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(self.m.usage_text(u), "5h 9% · week 95% left (3 h ago)")
         self.assertEqual(self.m.usage_text(None), "limits not seen yet")
         self.assertEqual(self.m.usage_rank(u), 9)
+
+
+class FakeAnthropic:
+    """Anthropic's usage and sign-in endpoints, on this computer (CCA_API_URL)."""
+
+    def __init__(self):
+        import http.server
+        import threading
+        self.requests, self.tokens, self.refresh, self.refused, self.on_refresh = [], {}, {}, {}, None
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, status, body, headers=()):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                for k, v in [("Content-Type", "application/json"), ("Content-Length", str(len(data))), *headers]:
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                token = self.headers.get("Authorization", "")[len("Bearer "):]
+                fake.requests.append(("usage", token, {k.lower(): v for k, v in self.headers.items()}))
+                if token in fake.refused:
+                    status, headers = fake.refused[token]
+                    return self.reply(status, {"type": "error"}, headers)
+                if self.path != "/api/oauth/usage" or token not in fake.tokens:
+                    return self.reply(401, {"type": "error", "error": {"type": "authentication_error"}})
+                self.reply(200, fake.tokens[token])
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.requests.append(("token", body, {k.lower(): v for k, v in self.headers.items()}))
+                if fake.on_refresh:
+                    fake.on_refresh()
+                status, answer = fake.refresh.get(body.get("refresh_token"), (400, {"error": "invalid_grant"}))
+                self.reply(status, answer)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def kinds(self):
+        return [r[0] for r in self.requests]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def usage_answer(five=None, week=None):
+    def w(used, at):
+        return None if used is None else {"utilization": float(used), "utilization_precise": float(used),
+                                          "resets_at": at, "limit_dollars": None, "locked_reason": None}
+    return {"five_hour": w(five, "2099-01-01T05:00:00.123456+00:00"), "seven_day": w(week, "2099-01-07T00:00:00+00:00"),
+            "seven_day_opus": None, "extra_usage": {"is_enabled": False}}
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "cca renews sign-ins only on Linux, where it knows Claude Code's lock")
+class LiveCheckTests(unittest.TestCase):
+    """Limits asked of Anthropic, renewing a sign-in exactly as Claude Code does."""
+
+    def setUp(self):
+        self.sb = Sandbox()
+        self.api = FakeAnthropic()
+        self.sb.add(login=False)
+        self.cfg = self.sb.acct("acme") / "claude"
+
+    def tearDown(self):
+        self.api.close()
+        self.sb.cleanup()
+
+    def creds(self, access="old-access", refresh="old-refresh", hours=-1.0):
+        data = {"claudeAiOauth": {"accessToken": access, "refreshToken": refresh,
+                                  "expiresAt": int((time.time() + hours * 3600) * 1000),
+                                  "refreshTokenExpiresAt": 1900000000000, "scopes": ["user:inference", "user:profile"],
+                                  "subscriptionType": "max"},
+                "mcpOAuth": {"server": {"accessToken": "mcp-SECRET"}}}
+        f = self.cfg / ".credentials.json"
+        f.write_text(json.dumps(data))
+        f.chmod(0o600)
+
+    def env(self):
+        return {"CCA_API_URL": self.api.url, "CCA_OFFLINE": "0"}
+
+    def check(self):
+        return self.sb.run("usage", "--check", "acme", **self.env())
+
+    def record(self):
+        return json.loads((self.sb.acct("acme") / "cache" / "cca" / "usage.json").read_text())
+
+    def leftovers(self):
+        names = [".oauth_refresh.lock", ".oauth_refresh.lock.owner", ".storage-write.lock"]
+        return ([n for n in names if (self.cfg / n).exists()] + [p.name for p in self.cfg.glob("*.tmp.*")]
+                + (["claude.lock"] if (self.cfg.parent / "claude.lock").exists() else []))
+
+    def test_an_expired_sign_in_is_renewed_under_claude_codes_lock_and_saved_its_way(self):
+        self.creds()
+        seen = {}
+
+        def look():   # while the refresh is on the wire
+            seen["locks"] = [(self.cfg / ".oauth_refresh.lock").is_dir(), (self.cfg.parent / "claude.lock").is_dir()]
+            seen["owner"] = json.loads((self.cfg / ".oauth_refresh.lock.owner").read_text())
+
+        self.api.on_refresh = look
+        self.api.refresh["old-refresh"] = (200, {"access_token": "new-access", "refresh_token": "new-refresh",
+                                                 "expires_in": 28800, "scope": "user:inference user:profile"})
+        self.api.tokens["new-access"] = usage_answer(five=12, week=100)
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.api.kinds(), ["token", "usage"])
+        self.assertEqual(self.api.requests[0][1], {"grant_type": "refresh_token", "refresh_token": "old-refresh",
+                                                   "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+                                                   "scope": "user:inference user:profile"})
+        self.assertEqual(seen["locks"], [True, True])
+        owner = seen["owner"]
+        self.assertTrue({"pid", "lockBirthtimeMs", "legacyLockBirthtimeMs", "parentPid"} <= set(owner), owner)
+        if Path("/etc/machine-id").is_file():
+            self.assertEqual(list(owner), ["pid", "procStart", "pidDomain", "pidSpace", "lockBirthtimeMs",
+                                           "legacyLockBirthtimeMs", "parentPid"])
+            self.assertTrue(owner["pidDomain"].startswith("linux:" + Path("/etc/machine-id").read_text().strip()))
+        _kind, token, headers = self.api.requests[1]
+        self.assertEqual((token, headers["anthropic-beta"]), ("new-access", "oauth-2025-04-20"))
+        # saved the way Claude Code saves it: compact, same order, the rest of the file kept, mode 600
+        raw = (self.cfg / ".credentials.json").read_text()
+        self.assertNotIn("\n", raw)
+        d = json.loads(raw)
+        self.assertEqual(d["mcpOAuth"], {"server": {"accessToken": "mcp-SECRET"}})
+        o = d["claudeAiOauth"]
+        self.assertEqual(list(o), ["accessToken", "refreshToken", "expiresAt", "refreshTokenExpiresAt", "scopes",
+                                   "subscriptionType"])
+        self.assertEqual((o["accessToken"], o["refreshToken"], o["refreshTokenExpiresAt"]),
+                         ("new-access", "new-refresh", 1900000000000))
+        self.assertAlmostEqual(o["expiresAt"] / 1000, time.time() + 28800, delta=60)
+        self.assertEqual(oct((self.cfg / ".credentials.json").stat().st_mode & 0o777), "0o600")
+        self.assertEqual(self.leftovers(), [])
+        rec = self.record()
+        self.assertEqual((rec["five_hour"]["used"], rec["seven_day"]["used"], rec["error"]), (12, 100, None))
+        self.assertEqual(rec["seven_day"]["resets_at"], 4071427200)
+        out = self.sb.run("usage", "--cached").stdout
+        self.assertIn("5h 88% · week 0% left", next(l for l in out.splitlines() if "acme" in l))
+
+    def test_a_renewal_already_under_way_is_waited_for_and_used(self):
+        self.creds()
+        (self.cfg / ".oauth_refresh.lock").mkdir()   # a session renewing it right now
+        self.api.tokens["their-access"] = usage_answer(week=50)
+        p = subprocess.Popen([PY, str(CCA), "usage", "--check", "acme"], env=self.sb.env(**self.env()),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.0)
+        self.creds(access="their-access", refresh="their-refresh", hours=8)
+        (self.cfg / ".oauth_refresh.lock").rmdir()
+        self.assertEqual(p.wait(30), 0)
+        self.assertEqual(self.api.kinds(), ["usage"])   # never spent the refresh token a second time
+        self.assertEqual(self.record()["seven_day"]["used"], 50)
+        self.assertEqual(json.loads((self.cfg / ".credentials.json").read_text())["claudeAiOauth"]["refreshToken"],
+                         "their-refresh")
+
+    def test_a_refused_renewal_leaves_the_sign_in_alone_and_waits_before_trying_again(self):
+        self.creds()
+        before = (self.cfg / ".credentials.json").read_text()
+        self.check()
+        rec = self.record()
+        self.assertIn("no longer works (cca login acme)", rec["error"])
+        self.assertGreater(rec["retry"], time.time() + 3000)
+        self.assertEqual((self.cfg / ".credentials.json").read_text(), before)
+        self.assertEqual(self.leftovers(), [])
+        r = self.sb.run("usage", **self.env())
+        mine = [x for x in self.api.requests if x[1] in ("old-access", "old-refresh")
+                or isinstance(x[1], dict) and x[1].get("refresh_token") == "old-refresh"]
+        self.assertEqual(len(mine), 1)   # `cca usage` doesn't ask again before then
+        self.assertIn("no longer works", next(l for l in r.stdout.splitlines() if "acme" in l))
+
+    def test_a_fresh_sign_in_is_used_as_it_is_and_429_is_respected(self):
+        self.creds(access="good", hours=5)
+        self.api.refused["good"] = (429, [("Retry-After", "120")])
+        self.check()
+        rec = self.record()
+        self.assertEqual(self.api.kinds(), ["usage"])
+        self.assertIn("less often", rec["error"])
+        self.assertAlmostEqual(rec["retry"], time.time() + 120, delta=20)
+
+    def test_cca_usage_checks_live_waits_for_the_answer_and_not_again_within_a_minute(self):
+        self.creds(access="good", hours=5)
+        self.api.tokens["good"] = usage_answer(five=40, week=10)
+        r = self.sb.run("usage", **self.env())
+        self.assertIn("5h 60% · week 90% left", next(l for l in r.stdout.splitlines() if "acme" in l), r.stdout)
+        asked = len(self.api.requests)
+        self.sb.run("usage", **self.env())
+        self.assertEqual(len(self.api.requests), asked)
 
 
 class DaysLeftTests(unittest.TestCase):
@@ -1818,6 +2072,157 @@ class CarryOnTests(unittest.TestCase):
         self.assertIn(json.dumps(os.path.realpath(CCA)), ts)
         for n in names:
             self.assertIn(f'"name": "{n}"', ts)
+
+
+class SeatTests(unittest.TestCase):
+    """Linux: a session cca starts runs in a seat, a link to its account's
+    folder, and /account-switch turns the link: the same session goes on as the
+    other account, nothing closes, and no sign-in moves."""
+
+    trust = CarryOnTests.trust
+    zsh = CarryOnTests.zsh
+    ran = CarryOnTests.ran
+    tearDown = CarryOnTests.tearDown
+
+    def setUp(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("seats are Linux-only")
+        CarryOnTests.setUp(self)
+        self.seats = self.sb.cca_home / "seats"
+        self.acme, self.globex = (self.sb.acct(n) / "claude" for n in ("acme", "globex"))
+
+    def switch(self, run, **env):
+        env = {"CCA_SEATS": "1", "FAKE_AFTER_RUN": "0", **env}
+        return self.zsh("claude @acme", FAKE_RUN=run + '; echo "now: $(readlink "$CLAUDE_CONFIG_DIR")"', **env)
+
+    def test_a_session_starts_in_its_own_seat(self):
+        self.zsh("claude @acme", CCA_SEATS="1")
+        (s,) = self.sb.records("session")
+        seat = Path(s["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(seat, self.seats / str(s["pid"]))   # Claude Code took over cca's process
+        self.assertEqual(os.readlink(seat), str(self.acme))
+        self.assertEqual(s["env"]["CCA_ACCOUNT"], "acme")
+        self.assertEqual(oct(self.seats.stat().st_mode & 0o777), "0o700")
+
+    def test_switch_turns_the_seat_and_the_session_goes_on(self):
+        before = {p: (p / ".credentials.json").read_bytes() for p in (self.acme, self.globex)}
+        self.switch("cca switch globex --yes && cca ls")
+        ran = self.ran()
+        self.assertEqual(len(self.sb.records("session")), 1, ran)   # nothing closed or reopened
+        self.assertIn("This session runs on 'globex' now", ran)
+        self.assertIn('choose "Copy to … and continue" (Enter alone exits), then "Continue"', ran)
+        self.assertIn(f"now: {self.globex}", ran)
+        row = next(l for l in ran.splitlines() if " globex " in f" {l} " and "@" in l)
+        self.assertIn(" 1 ", f" {row} ")   # the session counts for the account it's on now
+        for p in (self.acme, self.globex):
+            self.assertEqual((p / ".credentials.json").read_bytes(), before[p])   # no sign-in moved
+            self.assertEqual([x.name for x in p.iterdir() if "lock" in x.name], [])
+            self.assertFalse((p.parent / "claude.lock").exists())
+        self.assertEqual(list((self.sb.cca_home / "run").glob("*.json")), [])   # no reopening
+
+    def test_account_switch_in_the_session_does_the_same(self):
+        self.switch("cca slash account-switch globex")
+        self.assertEqual(len(self.sb.records("session")), 1)
+        self.assertIn(f"now: {self.globex}", self.ran())
+        self.assertIn("This session runs on **globex** now", self.ran())   # the mod shows it as markdown
+
+    def test_the_seat_turns_only_between_renewals(self):
+        # a session renewing acme's sign-in holds Claude Code's lock: the switch waits for it to finish
+        lock = self.acme / ".oauth_refresh.lock"
+        lock.mkdir()
+        freed = []
+
+        def free():
+            freed.append(time.time())
+            lock.rmdir()
+        timer = threading.Timer(2.0, free)
+        timer.start()
+        try:
+            self.switch("cca switch globex --yes")
+        finally:
+            timer.cancel()
+        (s,) = self.sb.records("session")
+        self.assertIn(f"now: {self.globex}", self.ran())
+        self.assertTrue(freed)
+        self.assertGreaterEqual(Path(s["env"]["CLAUDE_CONFIG_DIR"]).lstat().st_mtime, freed[0] - 0.05)
+
+    def test_connector_sign_ins_make_it_reopen_instead(self):
+        # a session keeps the connector sign-ins it read in memory and saves them where it runs:
+        # with real ones on either side, the conversation moves the old way, by reopening
+        p = self.globex / ".credentials.json"
+        d = json.loads(p.read_text())
+        d["mcpOAuth"] = {"plugin:x:slack|abc": {"serverName": "slack", "accessToken": "t", "refreshToken": "r"},
+                         "plugin:x:docs|def": {"serverName": "docs", "accessToken": ""}}
+        p.write_text(json.dumps(d))
+        code, out = self.switch("cca switch globex --yes")
+        (a, sid), (b, b_sid) = [(s["env"]["CCA_ACCOUNT"], s["sid"]) for s in self.sb.records("session")]
+        self.assertEqual((a, b, b_sid), ("acme", "globex", sid))
+        self.assertIn("reopens instead of switching in place: 'globex' has connectors signed in (plugin:x:slack)",
+                      self.ran())
+        self.assertIn('choose "Copy to … and continue" (Enter alone exits)', out)
+
+    def test_a_session_on_its_1_year_token_reopens_instead(self):
+        self.sb.add("initech", "it@initech.test")
+        meta = self.sb.acct("initech") / "account.json"
+        c = self.sb.acct("initech") / "claude" / ".credentials.json"
+        d = json.loads(c.read_text())
+        d["claudeAiOauth"]["refreshTokenExpiresAt"] = (time.time() - 86400) * 1000   # its sign-in ended
+        c.write_text(json.dumps(d))
+        (self.sb.acct("initech") / "token").write_text(TOKEN)
+        m = json.loads(meta.read_text())
+        m["token"] = {"created": time.time(), "expires": time.time() + 300 * 86400}
+        meta.write_text(json.dumps(m))
+        self.trust("initech", self.work)
+        self.switch("cca switch initech --yes")
+        self.assertIn("would run on its 1-year token", self.ran())
+        self.assertEqual([s["env"]["CCA_ACCOUNT"] for s in self.sb.records("session")], ["acme", "initech"])
+
+    def test_old_seats_go_new_ones_stay(self):
+        self.seats.mkdir(mode=0o700)
+        old, new = self.seats / "999999", self.seats / "999998"
+        for s in (old, new):
+            s.symlink_to(self.acme)
+            (self.seats / f".{s.name}.seen").write_text("x")
+        os.utime(old, (time.time() - 120,) * 2, follow_symlinks=False)
+        self.zsh("claude @acme", CCA_SEATS="1")
+        self.assertFalse(old.is_symlink())
+        self.assertFalse((self.seats / ".999999.seen").exists())
+        self.assertTrue(new.is_symlink())   # made a moment ago: its session may still be starting
+        self.assertTrue((self.seats / ".999998.seen").exists())
+
+    def test_seats_off_starts_in_the_folder_and_reopens_to_switch(self):
+        code, out = self.zsh("claude @acme", FAKE_RUN="cca switch globex --yes", CCA_SEATS="0")
+        (a, a_cfg), (b, b_cfg) = [(s["env"]["CCA_ACCOUNT"], s["env"]["CLAUDE_CONFIG_DIR"])
+                                  for s in self.sb.records("session")]
+        self.assertEqual((a, a_cfg, b, b_cfg), ("acme", str(self.acme), "globex", str(self.globex)))
+
+    def test_status_line_follows_the_seat_and_old_figures_stay_with_the_old_account(self):
+        seat = self.seats / "4242"
+        self.seats.mkdir(mode=0o700)
+        seat.symlink_to(self.acme)
+
+        def draw(limits):
+            return subprocess.run(["bash", "-c", cca.STATUSLINE_SH], input=json.dumps({"rate_limits": limits}),
+                                  text=True, capture_output=True,
+                                  env={**os.environ, "CLAUDE_CONFIG_DIR": str(seat), "CCA_ACCOUNT": "acme",
+                                       "CCA_ACCOUNT_DIR": str(self.acme.parent)}).stdout
+
+        def saved(folder):
+            f = folder.parent / "cache" / "cca" / "limits.json"
+            return json.loads(f.read_text()) if f.exists() else None
+        x = {"five_hour": {"used_percentage": 10, "resets_at": 4000}}
+        y = {"five_hour": {"used_percentage": 55, "resets_at": 4100}}
+        self.assertIn("◆ acme", draw(x))
+        self.assertEqual(saved(self.acme), x)
+        cca._point(seat, self.globex)   # the session switched in place
+        self.assertIn("◆ globex", draw(x))
+        self.assertIsNone(saved(self.globex))   # acme's figures, redrawn: not globex's
+        draw(y)                                  # a reply on globex brings its own
+        self.assertEqual(saved(self.globex), y)
+        self.assertEqual(saved(self.acme), x)
+        cca._point(seat, self.acme)              # and back: globex's figures stay globex's
+        draw(y)
+        self.assertEqual(saved(self.acme), x)
 
 
 if __name__ == "__main__":

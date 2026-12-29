@@ -10,6 +10,7 @@ agents, plugins, history and memory are shared from ~/.claude.
 works and what to re-check after a Claude Code upgrade.
 """
 
+import calendar
 import codecs
 import difflib
 import errno
@@ -22,6 +23,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -734,31 +736,78 @@ def choose_auth(acct, force=None):
 
 # -------------------------------------------------------------- plan usage
 
-# Your status line saves the plan limits Claude Code shows it (5-hour and
-# weekly) to $XDG_CACHE_HOME/summit/claude-usage.json, and cca's status-line
-# wrapper points XDG_CACHE_HOME at each account's own folder. So each account
-# has the figures its own sessions last saw. Nothing is fetched.
+# Each account's 5-hour and weekly limits come from two places, and the newer
+# figures win:
+#   - Anthropic, asked live: the request Claude Code's /usage makes (GET
+#     /api/oauth/usage with the account's sign-in). It counts everything the
+#     account did, on claude.ai, the phone, other computers and in sessions cca
+#     didn't start. Kept in the account's cache/cca/usage.json.
+#   - The status line: Claude Code hands it the limits its last reply came with,
+#     and cca's wrapper keeps them in cache/cca/limits.json. It rewrites the file
+#     only when they change, because Claude Code redraws the status line with the
+#     last figures it has, hours after the reply they came with.
+# The live check runs in a process of its own (`cca usage --check`), so quitting
+# the picker, Ctrl-C or starting Claude never cuts it off. CCA_OFFLINE=1 turns
+# it off. Your default account has no wrapper; your own status line may save its
+# limits to $XDG_CACHE_HOME/summit/claude-usage.json, and cca reads that when it
+# has nothing newer.
 WINDOWS = (("five_hour", "5h", "5-hour"), ("seven_day", "week", "weekly"))
+CHECK_EVERY = 60     # seconds: a check this recent is used as it is
+CHECK_WAIT = 6       # seconds `cca ls`, `cca usage` and /accounts wait for fresh figures
+_API = os.environ.get("CCA_API_URL")   # tests point this at a server of their own
+USAGE_URL = (_API or "https://api.anthropic.com") + "/api/oauth/usage"
+TOKEN_URL = (_API or "https://platform.claude.com") + "/v1/oauth/token"
+OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"   # Claude Code's own
 
 
-def usage_file(acct):
+def usage_dir(acct):
+    return CCA_HOME / "cache" / "default" if acct.is_default else acct.dir / "cache" / "cca"
+
+
+def live_file(acct):
+    return usage_dir(acct) / "usage.json"
+
+
+def summit_file(acct):
     if acct.is_default:
         return Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "summit" / "claude-usage.json"
     return acct.dir / "cache" / "summit" / "claude-usage.json"
 
 
+def _upgrade_status_file(d):
+    """cca 1.0 kept the whole last status-line update (status.json, with the
+    session's name and folder); keep only its limits, as limits.json."""
+    old, new = d / "status.json", d / "limits.json"
+    try:
+        if not old.exists():
+            return
+        data = try_json(old, None)
+        rl = data.get("rate_limits") if isinstance(data, dict) else None
+        if isinstance(rl, dict) and not new.exists():
+            st = old.stat()
+            write_atomic(new, json.dumps(rl, separators=(",", ":")).encode())
+            os.utime(new, (st.st_atime, st.st_mtime))
+        old.unlink()
+    except OSError:
+        pass
+
+
 def status_usage(acct):
-    """The limits in the last update Claude Code sent the account's status line
-    (cca's wrapper keeps it), in the shape usage_file has. For anyone whose
-    own status line doesn't save them."""
+    """The limits Claude Code last gave the account's status line, in
+    usage.json's shape, timed by when they last changed. None for the default
+    account (cca doesn't wrap its status line) and before the first update."""
     if acct.is_default:
         return None
-    f = acct.dir / "cache" / "cca" / "status.json"
-    d = try_json(f, None)
-    rl = d.get("rate_limits") if isinstance(d, dict) else None
+    d = usage_dir(acct)
+    _upgrade_status_file(d)
+    f = d / "limits.json"
+    rl = try_json(f, None)
     if not isinstance(rl, dict):
         return None
-    out = {"updated": int(f.stat().st_mtime)}
+    try:
+        out = {"updated": f.stat().st_mtime}
+    except OSError:
+        return None
     for key, _short, _long in WINDOWS:
         w = rl.get(key)
         ok = isinstance(w, dict) and isinstance(w.get("used_percentage"), (int, float))
@@ -766,20 +815,45 @@ def status_usage(acct):
     return out
 
 
+def live_usage(acct):
+    """The last live check's record, or {}: figures (with "updated", when they
+    were fetched), and "checked", "error" and "retry" for the latest attempt."""
+    d = try_json(live_file(acct), None)
+    return d if isinstance(d, dict) else {}
+
+
+def reported_at(acct):
+    """When the account's status line last got new limits (so, its last reply in
+    a session that shows them), or None."""
+    s = status_usage(acct)
+    if s:
+        return s["updated"]
+    d = try_json(summit_file(acct), None)
+    t = d.get("updated") if isinstance(d, dict) else None
+    return t if isinstance(t, (int, float)) and t > 0 else None
+
+
 def plan_usage(acct, now=None):
-    """{"updated": ts, "five_hour": w, "seven_day": w} as the account's status
-    line last saw it, or None. A window is None when the plan has no such limit
-    (or nothing was seen), else {"left": percent, "resets": ts or None}."""
+    """{"updated": ts, "five_hour": w, "seven_day": w, "source": ...} from the
+    newest figures cca has for the account, or None. A window is None when the
+    plan has no such limit (or nothing was seen), else {"left": percent,
+    "resets": ts or None}. "error" says why the latest live check failed."""
     now = time.time() if now is None else now
-    d = try_json(usage_file(acct), None)
-    if not isinstance(d, dict):
-        d = status_usage(acct)
+    live = live_usage(acct)
+    error = live.get("error")
+    if not isinstance(live.get("updated"), (int, float)):
+        live = None
+    status = status_usage(acct)
+    d = max((x for x in (live, status) if x), key=lambda x: x["updated"], default=None)
+    if d is None:
+        d = try_json(summit_file(acct), None)   # only when there's nothing newer: its time is a redraw's
     if not isinstance(d, dict):
         return None
     ended = d.get("ended") if isinstance(d.get("ended"), dict) else {}
     updated = d.get("updated")
-    out = {"updated": updated if isinstance(updated, (int, float)) and updated > 0 else None}
-    seen = False
+    out = {"updated": updated if isinstance(updated, (int, float)) and updated > 0 else None,
+           "source": "live" if d is live else "status line", "error": error}
+    seen = d is live   # a live answer with no windows means the plan has no such limits
     for key, _short, _long in WINDOWS:
         w, gone = d.get(key), ended.get(key)
         if isinstance(w, dict) and isinstance(w.get("used"), (int, float)) and w["used"] >= 0:
@@ -796,6 +870,368 @@ def plan_usage(acct, now=None):
         else:
             out[key] = None   # this plan has no such limit
     return out if seen else None
+
+
+# ---- the live check
+
+class CheckFailed(Exception):
+    def __init__(self, why, retry):
+        super().__init__(why)
+        self.retry = retry   # seconds before trying again
+
+
+def _iso_ts(s):
+    """Seconds since 1970 from an ISO 8601 time such as 2026-12-14T08:00:00.34+00:00."""
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$", s or "")
+    if not m:
+        return None
+    ts = calendar.timegm(tuple(int(x) for x in m.groups()[:6]) + (0, 0, 0))
+    tz = m.group(7)
+    if tz and tz != "Z":
+        ts -= (1 if tz[0] == "+" else -1) * (int(tz[1:3]) * 3600 + int(tz[-2:]) * 60)
+    return ts
+
+
+def _http_json(url, headers, body=None):
+    """(status, JSON answer or None, headers). Raises CheckFailed when Anthropic
+    can't be reached."""
+    import urllib.error
+    import urllib.request
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method="GET" if body is None else "POST",
+                                 headers={"User-Agent": f"cca/{VERSION} (Claude accounts)",
+                                          "Accept": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            status, raw, hdrs = r.status, r.read(), r.headers
+    except urllib.error.HTTPError as e:
+        status, raw, hdrs = e.code, e.read(), e.headers
+    except (OSError, ValueError) as e:   # URLError, timeouts and TLS are OSErrors
+        raise CheckFailed("couldn't reach Anthropic", 120) from e
+    try:
+        answer = json.loads(raw)
+    except ValueError:
+        answer = None
+    return status, answer if isinstance(answer, dict) else None, hdrs
+
+
+def _refused(status, hdrs, what):
+    if status == 429:
+        try:
+            wait = int(hdrs.get("Retry-After") or 300)
+        except ValueError:
+            wait = 300
+        return CheckFailed("Anthropic asked cca to check less often", max(60, min(wait, 3600)))
+    if status in (401, 403):
+        return CheckFailed(f"Anthropic didn't accept its sign-in for {what}", 600)
+    return CheckFailed(f"Anthropic answered {status}", 120)
+
+
+def _signin(acct):
+    """(the account's claudeAiOauth sign-in or None, whether it's in .credentials.json)."""
+    d = try_json(acct.claude / ".credentials.json", None)
+    if isinstance(d, dict):
+        o = d.get("claudeAiOauth")
+        return (o if isinstance(o, dict) else None), True
+    o = read_creds(acct).get("claudeAiOauth")   # the macOS Keychain
+    return (o if isinstance(o, dict) else None), False
+
+
+def _token_ok(o, not_this=None):
+    """The sign-in's access token, if it has a minute left (and isn't `not_this`)."""
+    t = o.get("accessToken") if o else None
+    exp = o.get("expiresAt") if o else None
+    if not t or t == not_this:
+        return None
+    return t if not isinstance(exp, (int, float)) or exp / 1000 > time.time() + 60 else None
+
+
+def _birthtime_ms(path):
+    """A folder's birth time in ms, as Node's fs.stat gives it (birthtimeMs)."""
+    st = os.stat(path)
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            buf = ctypes.create_string_buffer(256)
+            # statx(AT_FDCWD, path, 0, STATX_BTIME); stx_btime is at byte 80
+            if (ctypes.CDLL(None, use_errno=True).statx(-100, os.fsencode(path), 0, 0x800, buf) == 0
+                    and struct.unpack_from("I", buf, 0)[0] & 0x800):
+                sec, nsec = struct.unpack_from("qI", buf, 80)
+                return sec * 1e3 + nsec / 1e6
+        except (OSError, AttributeError):
+            pass
+    bt = getattr(st, "st_birthtime", None)
+    return bt * 1e3 if bt else st.st_mtime_ns / 1e6
+
+
+class SigninLock:
+    """Claude Code's lock for renewing a sign-in, taken the way Claude Code 2.1
+    takes it: the folders <config>/.oauth_refresh.lock and, for older versions,
+    <config>.lock, then an owner note Claude Code reads to tell a live lock from
+    one a crashed process left. A session renewing the same account at the same
+    moment waits, then reads the renewed sign-in instead of spending the same
+    refresh token (which would end the sign-in)."""
+
+    def __init__(self, config_dir):
+        self.main = config_dir / ".oauth_refresh.lock"
+        self.legacy = config_dir.parent / (config_dir.name + ".lock")
+        self.owner = config_dir / ".oauth_refresh.lock.owner"
+        self.held = []
+
+    def acquire(self, wait):
+        end = time.time() + wait
+        while True:
+            try:
+                os.mkdir(self.main)
+                try:
+                    os.mkdir(self.legacy)
+                except FileExistsError:
+                    os.rmdir(self.main)
+                    raise
+                self.held = [self.main, self.legacy]
+                self._note_owner()
+                return True
+            except FileExistsError:
+                if time.time() >= end:
+                    return False
+                time.sleep(0.1)
+
+    def _note_owner(self):
+        note = {"pid": os.getpid()}
+        try:
+            stat = Path("/proc/self/stat").read_text()
+            note["procStart"] = stat[stat.rindex(")") + 2:].split()[19]
+            ns = os.readlink("/proc/self/ns/pid")
+            note["pidDomain"] = f"linux:{Path('/etc/machine-id').read_text().strip()}:{ns}"
+            note["pidSpace"] = f"{socket.gethostname()}#{ns}"
+        except (OSError, ValueError, IndexError):
+            pass
+        note["lockBirthtimeMs"] = _birthtime_ms(self.main)
+        note["legacyLockBirthtimeMs"] = _birthtime_ms(self.legacy)
+        note["parentPid"] = os.getppid()
+        _replace_file(self.owner, json.dumps(note, separators=(",", ":")))
+
+    def release(self):
+        try:
+            self.owner.unlink()
+        except OSError:
+            pass
+        for d in reversed(self.held):
+            try:
+                os.rmdir(d)
+            except OSError:
+                pass
+        self.held = []
+
+
+def _replace_file(path, text):
+    """Write a file Claude Code reads the way it writes them: a temp file beside
+    it (mode 600), then a rename."""
+    tmp = path.with_name(f"{path.name}.tmp.{os.urandom(4).hex()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _save_signin(acct, spent, new):
+    """Put renewed tokens into .credentials.json as Claude Code does: under its
+    .storage-write.lock, onto a fresh read of the file so nothing else in it is
+    lost, compact. Leaves the file alone if someone else renewed it meanwhile."""
+    path = acct.claude / ".credentials.json"
+    lock = acct.claude / ".storage-write.lock"
+    end, held = time.time() + 10, False
+    while not held:
+        try:
+            os.mkdir(lock)
+            held = True
+        except FileExistsError:
+            if time.time() >= end:
+                break   # saving the new tokens matters more: the old refresh token is spent
+            time.sleep(0.02)
+    try:
+        data = try_json(path, None)
+        data = data if isinstance(data, dict) else {}
+        o = data.get("claudeAiOauth")
+        if not isinstance(o, dict):
+            o = data["claudeAiOauth"] = {}
+        if o.get("refreshToken") not in (None, spent):
+            return
+        o.update(new)
+        _replace_file(path, json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+    finally:
+        if held:
+            try:
+                os.rmdir(lock)
+            except OSError:
+                pass
+
+
+def _renew_signin(acct, not_this=None):
+    """A working access token for the account, renewing its sign-in the way
+    Claude Code does if it has none. Waits while someone else is renewing it."""
+    lock = SigninLock(acct.claude)
+    if not lock.acquire(wait=15):
+        raise CheckFailed("Claude Code was renewing its sign-in", 30)
+    try:
+        o, _in_file = _signin(acct)   # renewed while we waited?
+        token = _token_ok(o, not_this)
+        if token:
+            return token
+        spent = o.get("refreshToken") if o else None
+        if not spent:
+            raise CheckFailed("its sign-in has no refresh token", 3600)
+        body = {"grant_type": "refresh_token", "refresh_token": spent, "client_id": OAUTH_CLIENT_ID}
+        if isinstance(o.get("scopes"), list) and o["scopes"]:
+            body["scope"] = " ".join(o["scopes"])
+        status, d, hdrs = _http_json(TOKEN_URL, {"Content-Type": "application/json"}, body)
+        if status != 200 or not d or not isinstance(d.get("access_token"), str):
+            if status in (400, 401):
+                raise CheckFailed(f"its sign-in no longer works (cca login {acct.name})", 3600)
+            raise _refused(status, hdrs, "renewing")
+        new = {"accessToken": d["access_token"], "refreshToken": d.get("refresh_token") or spent,
+               "expiresAt": int(time.time() * 1000) + int(d.get("expires_in") or 3600) * 1000}
+        if isinstance(d.get("scope"), str) and d["scope"].split():
+            new["scopes"] = d["scope"].split()
+        _save_signin(acct, spent, new)
+        return new["accessToken"]
+    finally:
+        lock.release()
+
+
+def _ask_usage(token):
+    return _http_json(USAGE_URL, {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"})
+
+
+def fetch_usage(acct):
+    """The account's limits from Anthropic, in usage.json's shape. Renews an
+    expired sign-in first, on Linux, where cca knows Claude Code's lock; on
+    macOS and Windows it uses the sign-in while it's fresh (about 8 hours after
+    the account was last used) and leaves renewing to Claude Code."""
+    o, in_file = _signin(acct)
+    if not o or not (o.get("accessToken") or o.get("refreshToken")):
+        raise CheckFailed("not signed in", 3600)
+    can_renew = in_file and HAS_PROC and bool(o.get("refreshToken"))
+    token, renewed = _token_ok(o), False
+    if not token:
+        if not can_renew:
+            raise CheckFailed("its sign-in needs renewing, which Claude Code does when the account is next used",
+                              600)
+        token, renewed = _renew_signin(acct), True
+    status, d, hdrs = _ask_usage(token)
+    if status == 401 and can_renew and not renewed:   # revoked early: renew, as Claude Code does
+        token = _renew_signin(acct, not_this=token)
+        status, d, hdrs = _ask_usage(token)
+    if status != 200 or d is None:
+        raise _refused(status, hdrs, "its limits")
+    out = {}
+    for key, _short, _long in WINDOWS:
+        w = d.get(key)
+        u = w.get("utilization") if isinstance(w, dict) else None
+        out[key] = ({"used": max(0, min(100, int(round(u)))), "resets_at": _iso_ts(w.get("resets_at")) or 0}
+                    if isinstance(u, (int, float)) else None)
+    return out
+
+
+def _check_one(acct):
+    claim = usage_dir(acct) / "usage.checking"   # one check per account at a time, across processes
+    try:
+        claim.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(claim)
+        except FileExistsError:
+            if time.time() - claim.stat().st_mtime < 90:
+                return
+            os.rmdir(claim)   # a check that died
+            os.mkdir(claim)
+    except OSError:
+        return
+    try:
+        rec = live_usage(acct)
+        try:
+            rec = {**fetch_usage(acct), "updated": time.time(), "error": None, "retry": 0}
+        except CheckFailed as e:
+            rec.update(error=str(e), retry=time.time() + e.retry)
+        except Exception as e:  # noqa: BLE001 - a surprise answer must not stop the other accounts' checks
+            rec.update(error=f"the check failed ({type(e).__name__})", retry=time.time() + 300)
+        rec["checked"] = time.time()
+        write_json(live_file(acct), rec)
+    finally:
+        try:
+            os.rmdir(claim)
+        except OSError:
+            pass
+
+
+def check_usage(names):
+    """`cca usage --check NAME…`: the live check, in its own process and session,
+    one thread per account. Ctrl-C and a closing terminal don't reach it, so a
+    renewal always gets saved."""
+    import threading
+    for sig in ("SIGINT", "SIGHUP"):
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), signal.SIG_IGN)
+    threads = [threading.Thread(target=_check_one, args=(Account(canon(n)),))
+               for n in names if Account(canon(n)).exists()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return 0
+
+
+def start_usage_check(names=None):
+    """Start the live check for the accounts not checked in the last minute, in
+    a process of its own. Returns (when it started, the names it checks)."""
+    now = time.time()
+    if os.environ.get("CCA_OFFLINE") == "1":
+        return now, []
+    due = []
+    for n in ([DEFAULT] + account_names()) if names is None else names:
+        rec = live_usage(Account(n))
+        checked, retry = rec.get("checked"), rec.get("retry")
+        if not (isinstance(retry, (int, float)) and now < retry) and not (
+                isinstance(checked, (int, float)) and 0 <= now - checked < CHECK_EVERY):
+            due.append(n)
+    if due:
+        argv = [sys.executable, os.path.abspath(__file__), "usage", "--check", *due]
+        extra = ({"creationflags": 0x00000008 | 0x00000200 | 0x08000000} if IS_WIN   # detached, own group, no window
+                 else {"start_new_session": True})
+        try:
+            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             cwd=str(HOME), close_fds=True, **extra)
+        except OSError:
+            return now, []
+    return now, due
+
+
+def checked_since(names, since):
+    """Those of `names` whose live check hasn't answered since `since`."""
+    out = []
+    for n in names:
+        c = live_usage(Account(n)).get("checked")
+        if not (isinstance(c, (int, float)) and c >= since):
+            out.append(n)
+    return out
+
+
+def fresh_usage(names=None, wait=CHECK_WAIT):
+    """Check the accounts live and wait up to `wait` seconds for the answers.
+    One that doesn't answer in time keeps the figures cca already has."""
+    since, due = start_usage_check(names)
+    end = time.time() + wait
+    while due and time.time() < end:
+        time.sleep(0.05)
+        due = checked_since(due, since)
 
 
 def usage_color(left):
@@ -833,6 +1269,8 @@ def usage_segments(u, age_after=15 * 60):
         w = u.get(key)
         if w:
             segs += [((" · " if segs else "") + short + " ", "2"), (f"{w['left']}%", usage_color(w["left"]))]
+    if not segs:
+        return [("no 5-hour or weekly limit", "2")]
     segs.append((" left", "2"))
     if u.get("updated") and time.time() - u["updated"] > age_after:
         segs.append((f" ({ago(u['updated'])})", "2"))
@@ -843,16 +1281,24 @@ def usage_text(u, age_after=15 * 60):
     return "".join(t for t, _ in usage_segments(u, age_after))
 
 
-def usage_details(u):
-    """One line for the picker's details and /accounts."""
+def usage_details(u, error=None):
+    """One line for the picker's details: the limits, how fresh, and why the
+    latest live check failed, if it did."""
     if not u:
-        return "limits: not seen yet (they show after this account's next reply in Claude Code)"
+        return "limits: not seen yet " + (f"(couldn't check: {error})" if error
+                                          else "(cca asks Anthropic once the account is signed in)")
     parts = []
     for key, _short, long in WINDOWS:
         w = u.get(key)
         if w:
             parts.append(f"{long} {w['left']}% left" + (f" (resets {at_time(w['resets'])})" if w["resets"] else ""))
-    return "limits: " + " · ".join(parts) + (f" · as of {ago(u['updated'])}" if u.get("updated") else "")
+    when = ""
+    if u.get("updated"):
+        when = (f" · checked {ago(u['updated'])}" if u.get("source") == "live"
+                else f" · as its status line saw them {ago(u['updated'])}")
+    if u.get("error"):
+        when += f" · couldn't check now: {u['error']}"
+    return "limits: " + (" · ".join(parts) or "no 5-hour or weekly limit") + when
 
 
 def usage_rank(u):
@@ -860,7 +1306,7 @@ def usage_rank(u):
     if not u:
         return -1
     lefts = [u[k]["left"] for k, _s, _l in WINDOWS if u.get(k)]
-    return min(lefts) if lefts else -1
+    return min(lefts) if lefts else 100   # a plan without these limits
 
 
 # -------------------------------------------------------------- environment
@@ -907,6 +1353,9 @@ def shared_memory_base(acct):
 
 
 def account_env(acct, mode="login", token=None):
+    """A session's environment. CCA_ACCOUNT and CCA_ACCOUNT_DIR name the account
+    it starts on; a seated session may move on (see "switching in place"), so
+    cca and its scripts ask the seat where it is now."""
     env = scrubbed(os.environ, AUTH_VARS + SESSION_VARS + CCA_VARS + MEMORY_VARS)
     env["CLAUDE_CONFIG_DIR"] = str(acct.claude)
     env["CCA_ACCOUNT"] = acct.name
@@ -972,8 +1421,11 @@ BROWSER_SH = r"""#!/usr/bin/env bash
 # profile, which remembers the account's claude.ai sign-in. Every other link
 # opens in your normal browser.
 url=${1-}
-acct_dir=${CCA_ACCOUNT_DIR-}
-if [ -z "$acct_dir" ] && [ -n "${CLAUDE_CONFIG_DIR-}" ]; then acct_dir=$(dirname -- "$CLAUDE_CONFIG_DIR"); fi
+cfg=${CLAUDE_CONFIG_DIR-} acct_dir=${CCA_ACCOUNT_DIR-}
+case $cfg in */seats/[0-9]*)   # a session that can switch accounts in place: the one it's on now
+  if t=$(readlink -f -- "$cfg"); then acct_dir=${t%/*}; fi ;;
+esac
+if [ -z "$acct_dir" ] && [ -n "$cfg" ]; then acct_dir=$(dirname -- "$cfg"); fi
 host=$(printf '%s' "$url" | sed -nE 's#^[Hh][Tt][Tt][Pp][Ss]?://([^/:?#@]+).*#\1#p' | tr 'A-Z' 'a-z')
 own=${CCA_FORCE_PROFILE-}
 case "$host" in
@@ -1030,19 +1482,40 @@ STATUSLINE_SH = r"""#!/usr/bin/env bash
 # this. It puts the account name in front, and it points XDG_CACHE_HOME at the
 # account's own folder, so anything your status line saves (such as plan usage
 # for the Summit desktop card) stays separate from your default account's.
-# It also keeps the last update Claude Code sent (cache/cca/status.json, only
-# this computer reads it), which is where cca's "limits left" come from.
-acct_dir=${CCA_ACCOUNT_DIR-}
-if [ -z "$acct_dir" ] && [ -n "${CLAUDE_CONFIG_DIR-}" ]; then acct_dir=$(dirname -- "$CLAUDE_CONFIG_DIR"); fi
-name=${CCA_ACCOUNT:-${acct_dir##*/}}
+# It also keeps the plan limits Claude Code sends (cache/cca/limits.json), cca's
+# fallback when it can't ask Anthropic. The file is rewritten only when they
+# change, so its time says when they were new: Claude Code redraws the status line
+# with the last figures it has, hours after the reply that brought them.
+# A session in a seat (Linux) can switch accounts without closing: the seat
+# says which account it's on now, and the figures it had before the switch
+# stay with the account before, until a reply on the new one brings its own.
+cfg=${CLAUDE_CONFIG_DIR-} acct_dir=${CCA_ACCOUNT_DIR-} name=${CCA_ACCOUNT-} seat=
+case $cfg in */seats/[0-9]*)
+  if t=$(readlink -f -- "$cfg"); then seat=$cfg acct_dir=${t%/*} name=${acct_dir##*/}; fi ;;
+esac
+if [ -z "$acct_dir" ] && [ -n "$cfg" ]; then acct_dir=$(dirname -- "$cfg"); fi
+name=${name:-${acct_dir##*/}}
 label=$(printf '\033[1;38;2;185;163;245m◆ %s\033[0m' "$name")
 cmd=
 if [ -n "$acct_dir" ] && [ -r "$acct_dir/statusline.cmd" ]; then cmd=$(cat -- "$acct_dir/statusline.cmd"); fi
 input=$(cat)
-# only updates that carry the plan limits, so one without them keeps the last figures
-if [ -n "$acct_dir" ] && [[ $input == *'"rate_limits"'* ]] && mkdir -p -- "$acct_dir/cache/cca" 2>/dev/null; then
-  ( umask 077; printf '%s' "$input" > "$acct_dir/cache/cca/.status.$$" &&
-    mv -f -- "$acct_dir/cache/cca/.status.$$" "$acct_dir/cache/cca/status.json" ) 2>/dev/null
+re='"rate_limits"[[:space:]]*:[[:space:]]*(\{([^{}]|\{[^{}]*\})*\})'
+if [ -n "$acct_dir" ] && [[ $input =~ $re ]]; then
+  limits=${BASH_REMATCH[1]} old=
+  if [ -n "$seat" ]; then   # .<pid>.seen: the account, a newline, the figures this session showed last
+    seen_file="${seat%/*}/.${seat##*/}.seen" seen= nl=$'\n'
+    { IFS= read -r -d '' seen < "$seen_file"; } 2>/dev/null
+    if [ -n "$seen" ] && [ "${seen#*"$nl"}" = "$limits" ]; then
+      [ "${seen%%"$nl"*}" = "$acct_dir" ] || limits=
+    else
+      ( umask 077; printf '%s\n%s' "$acct_dir" "$limits" > "$seen_file.$$" && mv -f -- "$seen_file.$$" "$seen_file" ) 2>/dev/null
+    fi
+  fi
+  { IFS= read -r -d '' old < "$acct_dir/cache/cca/limits.json"; } 2>/dev/null
+  if [ -n "$limits" ] && [ "$limits" != "$old" ] && mkdir -p -- "$acct_dir/cache/cca" 2>/dev/null; then
+    ( umask 077; printf '%s' "$limits" > "$acct_dir/cache/cca/.limits.$$" &&
+      mv -f -- "$acct_dir/cache/cca/.limits.$$" "$acct_dir/cache/cca/limits.json" ) 2>/dev/null
+  fi
 fi
 if [ -z "$cmd" ]; then printf '%s\n' "$label"; exit 0; fi
 mkdir -p -- "$acct_dir/cache" 2>/dev/null
@@ -1927,6 +2400,22 @@ def count_sessions(raw=False):
             counts[cfg] = counts.get(cfg, 0) + n
         return counts
     counts = {}
+    for _pid, cfg in _claude_procs():
+        if seat_of(cfg):   # a session in a seat counts for the account it's on now
+            try:
+                cfg = os.readlink(cfg)
+            except OSError:
+                pass
+        if not raw:
+            acct_dir = Path(cfg).parent
+            if acct_dir.parent == CCA_HOME / "accounts" and acct_dir.is_symlink():
+                cfg = str(acct_dir.parent / os.readlink(acct_dir) / "claude")
+        counts[cfg] = counts.get(cfg, 0) + 1
+    return counts
+
+
+def _claude_procs():
+    """(pid, CLAUDE_CONFIG_DIR as set) of every running claude (Linux)."""
     for p in _proc_pids():
         try:
             with open(f"/proc/{p}/comm", "rb") as f:
@@ -1941,12 +2430,7 @@ def count_sessions(raw=False):
             if kv.startswith(b"CLAUDE_CONFIG_DIR=") and len(kv) > 18:
                 cfg = kv[18:].decode(errors="replace")
                 break
-        if not raw:
-            acct_dir = Path(cfg).parent
-            if acct_dir.parent == CCA_HOME / "accounts" and acct_dir.is_symlink():
-                cfg = str(acct_dir.parent / os.readlink(acct_dir) / "claude")
-        counts[cfg] = counts.get(cfg, 0) + 1
-    return counts
+        yield int(p), cfg
 
 
 def _holds_files_in(pid, folder):
@@ -2771,7 +3255,13 @@ def launch(acct, args, force=None, why=None, ask=True, wait=0):
         warn(n)
     if carried:
         say(dim(f"  '{acct.name}' keeps its own settings for: {', '.join(sorted(carried))}"))
-    exec_claude(args, account_env(acct, mode, token))
+    env = account_env(acct, mode, token)
+    if seat_ok(acct, mode):
+        try:
+            env["CLAUDE_CONFIG_DIR"] = str(make_seat(acct))
+        except OSError as e:
+            warn(f"No seat for this session ({e}), so /account-switch reopens it instead of switching it in place.")
+    exec_claude(args, env)
 
 
 def run_auto(args):
@@ -2956,6 +3446,7 @@ def cmd_ls(args):
     except CcaError:
         here_choice = None
     here_acct = here_choice.name if here_choice else None
+    fresh_usage()
     for line in accounts_table(here_acct):
         print(line)
     print()
@@ -2963,41 +3454,53 @@ def cmd_ls(args):
         print(f"● = the account plain `claude` uses here ({here_choice.why}).")
     elif here_choice:
         print(f"Plain `claude` here runs as it is: {here_choice.why}.")
-    print("LIMITS LEFT: the 5-hour and weekly plan limits, as each account's status line last saw them.")
+    print("LIMITS LEFT: the 5-hour and weekly plan limits, checked with Anthropic just now. An age, like (3 h ago),")
+    print("means an account couldn't be checked (`cca usage` says why) and shows what its status line last saw.")
     return 0
 
 
 def usage_rows():
-    """Every account's plan limits as its status line last saw them, for
-    `cca usage` and desktop cards. Reads files only: no network, no secrets."""
+    """Every account's plan limits, the newest cca has, for `cca usage` and
+    desktop cards. "updated" is when the figures were new; "reported" when the
+    account's status line last got new ones (its last reply). No secrets."""
     counts = count_sessions()
     rows = []
     for name in [DEFAULT] + account_names():
         a = Account(name)
-        u = plan_usage(a)
+        u = plan_usage(a) or {}
         row = {"name": shown(name), "email": login_info(a)["email"],
                "running": counts.get(str(a.claude), 0),
-               "updated": (u or {}).get("updated")}
+               "updated": u.get("updated"), "source": u.get("source"), "error": live_usage(a).get("error"),
+               "reported": reported_at(a)}
         for key, _short, _long in WINDOWS:
-            w = (u or {}).get(key)
+            w = u.get(key)
             row[key] = None if w is None else {"left": w["left"], "used": 100 - w["left"], "resets": w["resets"]}
         rows.append(row)
     return rows
 
 
 def cmd_usage(args):
-    _pos, flags = take_flags(args, {"--json": False})
+    pos, flags = take_flags(args, {"--json": False, "--cached": False, "--check": False})
+    if flags.get("--check"):   # the live check's own process (start_usage_check starts it)
+        return check_usage(pos)
+    if not flags.get("--cached"):
+        fresh_usage()
     rows = usage_rows()
-    seen = [r for r in rows if r["updated"]]
-    latest = max(seen, key=lambda r: r["updated"])["name"] if seen else None
+    seen = [r for r in rows if r["reported"]]
+    latest = max(seen, key=lambda r: r["reported"])["name"] if seen else None
     if flags.get("--json"):
         print(json.dumps({"version": 1, "latest": latest, "accounts": rows}))
         return 0
     width = max(len(r["name"]) for r in rows)
     for name, r in zip([DEFAULT] + account_names(), rows):
-        segs = usage_segments(plan_usage(Account(name)))
+        u = plan_usage(Account(name))
         mark = "●" if r["name"] == latest else " "
-        print(f"{mark} {bold(r['name'].ljust(width))}  " + "".join(_c(c, t) for t, c in segs))
+        line = f"{mark} {bold(r['name'].ljust(width))}  " + "".join(_c(c, t) for t, c in usage_segments(u))
+        if u and u.get("error") and u.get("source") != "live":
+            line += dim(f"  couldn't check: {u['error']}")
+        elif not u and r["error"]:
+            line += dim(f"  ({r['error']})")
+        print(line)
     if latest:
         print(dim(f"● = the account whose status line reported last ({latest})."))
     return 0
@@ -3108,6 +3611,193 @@ def cmd_use(args):
         "  For a single session: claude @<name>   (or: cca <name>)")
 
 
+# --------------------------------------------- switching in place (Linux)
+#
+# Claude Code reads a session's sign-in from its config folder and notices when
+# it changes there: that's how a running session used to carry on after
+# `claude login` in another terminal. cca gives each account its own folder, so
+# on Linux every session cca starts runs in a seat of its own: its
+# CLAUDE_CONFIG_DIR is ~/.claude-accounts/seats/<pid>, a link to the account's
+# folder. /account-switch (and `cca switch`) turns that link to the other
+# account's folder, and the same session goes on there. Nothing closes or
+# restarts: /effort, the permission mode, background work and MCP servers stay.
+# No sign-in moves or gets copied: each stays in its own account's folder,
+# renewed under Claude Code's lock by whichever session uses it, and the link
+# turns while both accounts' locks are held, so no renewal is half done.
+#
+# Claude Code (2.1.339) checks whose a conversation is. After a switch it holds
+# the next message ("This session belongs to another account, so nothing was
+# sent") and asks on the one after: "Copy to <account> and continue" copies the
+# conversation to the new account, on this computer, and sends the message.
+# The question is Claude Code's own; cca can't answer it for you.
+#
+# Sessions without a seat reopen instead (see handoff): your default account
+# (its .claude.json isn't in its folder), an account on its 1-year token (Claude
+# Code takes that from an environment variable, once), macOS (the sign-in is in
+# the Keychain, under the folder's path), Windows, and CCA_SEATS=0.
+
+def seats_dir():
+    return CCA_HOME / "seats"
+
+
+def seat_of(cfg):
+    """The seat a session's CLAUDE_CONFIG_DIR names, or None."""
+    if not cfg or not HAS_PROC:
+        return None
+    p = Path(cfg)
+    return p if p.parent == seats_dir() and p.name.isdigit() and p.is_symlink() else None
+
+
+def seat_ok(acct, mode):
+    return HAS_PROC and mode == "login" and not acct.is_default and os.environ.get("CCA_SEATS") != "0"
+
+
+def _point(link, target):
+    """Make `link` point at `target`, replacing what it pointed at in one step."""
+    tmp = link.with_name(f".{link.name}.{os.urandom(4).hex()}")
+    os.symlink(str(target), tmp)
+    try:
+        os.replace(tmp, link)
+    except OSError:
+        tmp.unlink()
+        raise
+
+
+def prune_seats():
+    """Seats no running claude uses any more. A seat is kept a minute after it's
+    made or turned: cca makes it just before Claude Code starts in its place."""
+    d = seats_dir()
+    try:
+        entries = list(d.iterdir())
+    except OSError:
+        return
+    used = {cfg for _pid, cfg in _claude_procs()} if entries else set()
+    now = time.time()
+    for p in entries:
+        try:
+            if p.name.isdigit() and p.is_symlink() and str(p) not in used and now - p.lstat().st_mtime > 60:
+                p.unlink()
+        except OSError:
+            pass
+    for p in entries:   # the limits a seat's status line saw last (see STATUSLINE_SH), once the seat is gone
+        n = p.name
+        try:
+            if n.startswith(".") and n.endswith(".seen") and not (d / n[1:-5]).is_symlink():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def make_seat(acct):
+    """The seat for the session that starts in this process (exec keeps the pid)."""
+    d = seats_dir()
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    prune_seats()
+    seat = d / str(os.getpid())
+    _point(seat, acct.claude)
+    return seat
+
+
+class _DirLock:
+    """A lock Claude Code takes by making a folder (.storage-write.lock)."""
+
+    def __init__(self, path):
+        self.path, self.held = path, False
+
+    def acquire(self, wait):
+        end = time.time() + wait
+        while True:
+            try:
+                os.mkdir(self.path)
+                self.held = True
+                return True
+            except FileExistsError:
+                if time.time() >= end:
+                    return False
+                time.sleep(0.05)
+
+    def release(self):
+        if self.held:
+            self.held = False
+            try:
+                os.rmdir(self.path)
+            except OSError:
+                pass
+
+
+def turn_seat(seat, acct):
+    """Point a session's seat at the account's folder while neither account's
+    sign-in is being renewed or saved: both accounts' locks are held (in one
+    order, so two switches can't wait on each other)."""
+    folders = sorted({Path(os.readlink(seat)).resolve(), acct.claude.resolve()}, key=str)
+    held = []
+    try:
+        for f in folders:
+            for lock in (SigninLock(f), _DirLock(f / ".storage-write.lock")):
+                if not lock.acquire(wait=30):
+                    die(f"Not switched: a session kept the sign-in in {tilde(f)} busy for 30 s. Try again.")
+                held.append(lock)
+        _point(seat, acct.claude)
+    finally:
+        for lock in reversed(held):
+            lock.release()
+
+
+def connector_signins(acct):
+    """The MCP connectors signed in (with a token) in the account's file."""
+    creds = read_creds(acct)
+    m = creds.get("mcpOAuth") if isinstance(creds, dict) else None
+    if not isinstance(m, dict):
+        return []
+    return sorted({str(k).split("|")[0] for k, v in m.items()
+                   if isinstance(v, dict) and (v.get("accessToken") or v.get("refreshToken"))})
+
+
+def why_not_in_place(cur, acct, mode):
+    """Why a session on `cur` can't go on as `acct` without reopening, or None."""
+    if acct.is_default:
+        return "your default account keeps its settings outside its folder"
+    if mode != "login":
+        return f"'{acct.name}' would run on its 1-year token, which Claude Code reads only when a session starts"
+    if shared_memory_base(cur) != shared_memory_base(acct):
+        return "the two accounts keep Claude's memory in different folders"
+    for a in (cur, acct):
+        signed = connector_signins(a)
+        if signed:
+            # A session keeps the connector sign-ins it read in memory and saves them into whichever
+            # folder it uses then: one account's would land in the other's, or overwrite them.
+            return (f"'{a.name}' has connectors signed in ({', '.join(signed[:3])}), and the session would save "
+                    "them into the other account")
+    return None
+
+
+def switch_in_place(sess, name):
+    """Move a seated session to another account without closing it (0). None:
+    it reopens there instead, and cca has said why if it isn't obvious."""
+    if not (sess.inside and sess.seat and sess.account):
+        return None
+    cur = Account(sess.account)
+    acct = get_account(name)
+    if acct.name == cur.name or not cur.exists():
+        return None
+    try:
+        mode = choose_auth(acct)[0]
+    except NeedsSignIn:
+        return None   # reopening signs it in first, or says why it can't
+    why = why_not_in_place(cur, acct, mode)
+    if why:
+        say(dim(f"(This session reopens instead of switching in place: {why}.)"))
+        return None
+    turn_seat(sess.seat, acct)
+    good(f"This session runs on '{acct.name}' now ({usage_text(plan_usage(acct))}). Nothing restarted, and "
+         "every sign-in stayed with its own account.")
+    say("Claude Code checks once before a conversation moves to another account: your next message stops with "
+        "\"This session belongs to another account\". Send it again, choose \"Copy to … and continue\" "
+        f"(Enter alone exits), then \"Continue\". The copy stays on this computer; the original stays with "
+        f"'{cur.name}'.")
+    return 0
+
+
 # ------------------------------------------------ inside a running session
 #
 # /account-switch closes the session and the conversation carries on in the
@@ -3130,6 +3820,7 @@ class Session:
         self.shell = int(env["CCA_SHELL"]) if (env.get("CCA_SHELL") or "").isdigit() else None
         cfg = env.get("CLAUDE_CONFIG_DIR")
         self.account = account_for_config_dir(cfg) if cfg else DEFAULT
+        self.seat = seat_of(cfg)   # on Linux: the link it runs through, which a switch turns
         self.inside = bool(SESSION_ID_RE.match(self.id) and self.pid)
 
     def waiting_shell(self):
@@ -3171,7 +3862,7 @@ def run_dir():
     return d
 
 
-def handoff(action, name=None, confirmed=False, email=None, prompt=None, wait=0, auto=False):
+def handoff(action, name=None, confirmed=False, email=None, prompt=None, wait=0, auto=False, in_place=True):
     """Close this session and carry its conversation on in the terminal that
     started it: on another account ("switch"; no name = choose there), or back
     on this one after a sign-in ("login") or a new account ("add").
@@ -3179,7 +3870,8 @@ def handoff(action, name=None, confirmed=False, email=None, prompt=None, wait=0,
     `prompt` is the first message the carried-on session gets: None for the
     usual one (CARRY_PROMPT), "" for none. `wait` limits each question on the
     way (0 waits as long as it takes). `auto`: `cca switch`, which Claude runs,
-    maybe with nobody at the terminal."""
+    maybe with nobody at the terminal. A session in a seat switches without
+    closing instead (switch_in_place), unless `in_place` is off."""
     sess = Session()
     if not sess.inside:
         die("That's for inside a Claude session (/account-switch there). In a terminal: claude @<name> -c")
@@ -3194,6 +3886,10 @@ def handoff(action, name=None, confirmed=False, email=None, prompt=None, wait=0,
     if action == "switch" and name and name == sess.account:
         say(f"This conversation is already on '{name}'.")
         return 0
+    if action == "switch" and name and in_place:
+        done = switch_in_place(sess, name)
+        if done is not None:
+            return done
     if action == "login" and not name:
         die("Which account? /account-login <account>")
     if action == "login" and name == DEFAULT:
@@ -3250,6 +3946,11 @@ def cmd_switch(args):
     if yes and not pos:
         die("--yes needs the account: cca switch <account> --yes   (with no account, cca asks in the terminal)")
     if pos:
+        # In a seat the session goes on as the other account without closing, and Claude Code itself asks
+        # the person before the conversation moves (so cca doesn't ask about another organisation either).
+        done = switch_in_place(Session(), pos[0])
+        if done is not None:
+            return done
         # Claude runs this, often with nobody at the terminal: an account that would stop to ask for a
         # sign-in, or about the folder, is refused here, while this session is still open to choose another.
         acct = get_account(pos[0])
@@ -3259,7 +3960,8 @@ def cmd_switch(args):
             except NeedsSignIn as e:
                 die(f"Not switching, so this session stays open: {e.why}. Renew it with: cca login {acct.name}")
         refuse_untrusted(acct)
-    return handoff("switch", pos[0] if pos else None, confirmed=yes, prompt=then, wait=CARRY_WAIT, auto=True)
+    return handoff("switch", pos[0] if pos else None, confirmed=yes, prompt=then, wait=CARRY_WAIT, auto=True,
+                   in_place=False)
 
 
 def process_cwd(pid):
@@ -3539,8 +4241,11 @@ def cmd_carry_on(args):
                     say(dim(f"  '{name}' hasn't trusted this folder yet, so Claude asks first. Answer yes."))
                     say(dim(f"  If it exits instead, this brings the conversation back: claude @{frm} --resume {sid}"))
                 first = CARRY_PROMPT.format(frm=shown(frm), to=shown(name)) if prompt is None else prompt
-                launch(acct, carried_args(acct, sid, first, effort), why=f"carried on from '{frm}'", ask=not alone,
-                       wait=wait)
+                args = carried_args(acct, sid, first, effort)
+                if "--resume" in args:   # (it names the account, or says "your current account")
+                    say(dim("  Claude Code asks once before the conversation moves: choose \"Copy to … and "
+                            "continue\" (Enter alone exits), then \"Continue\"."))
+                launch(acct, args, why=f"carried on from '{frm}'", ask=not alone, wait=wait)
         elif action == "login":
             acct = get_account(name)
             prepare(acct)
@@ -3632,6 +4337,7 @@ def ask_account(sess, cmd, page=0, typed=None):
     if not names:
         say("There's no other account yet. Add one: /account-add <name> [email]")
         return 0
+    fresh_usage(names + ([sess.account] if sess.account and sess.account not in names else []), wait=4)
     usage = {n: plan_usage(Account(n)) for n in names}
     near = did_you_mean(typed, names) if typed else []
     names.sort(key=lambda n: (n not in near, near.index(n) if n in near else 0,
@@ -3663,7 +4369,9 @@ def ask_switch(sess):
 
 
 def slash_complete(sess):
-    """Account names for the mod's typeahead, each with its limits and sign-in."""
+    """Account names for the mod's typeahead, each with its limits and sign-in.
+    Answers at once; the check it starts shows in the next suggestions."""
+    start_usage_check()
     rows = []
     for n in [DEFAULT] + account_names():
         u = plan_usage(Account(n))
@@ -3778,10 +4486,11 @@ def slash_accounts(sess):
         name, why = folder_account(here)
         lines.append(f"**Plain `claude` in {_md(tilde(here))}:** `{shown(name)}` · {_md(why)}")
     lines.append("")
+    fresh_usage()
     lines += accounts_markdown(sess.account if sess.inside else None)
     lines.append("")
-    lines.append("_Limits left: 5-hour and weekly, as each account's status line last saw them. "
-                 "🟢 plenty · 🟡 getting low · 🔴 nearly out._")
+    lines.append("_Limits left: 5-hour and weekly, checked with Anthropic just now (an age means an account "
+                 "couldn't be checked: what its status line last saw). 🟢 plenty · 🟡 getting low · 🔴 nearly out._")
     lines.append("")
     lines.append("`/account-switch <name>` moves this conversation · `/account-map <name>` sets this project's account")
     say("\n".join(lines))
@@ -4352,6 +5061,27 @@ class Picker:
         self.sel = self.names.index(current) if current in self.names else 0
         self.msg, self.ask, self.drawn, self.cols = None, None, 0, 0
         self.load()
+        start_usage_check(self.names)
+        self.seen = self.usage_mark()
+
+    def usage_mark(self):
+        marks = []
+        for n in self.names:
+            try:
+                marks.append(live_file(Account(n)).stat().st_mtime_ns)
+            except OSError:
+                marks.append(0)
+        return marks
+
+    def poll_usage(self):
+        """True when a live check has answered since the last look (redraw)."""
+        mark = self.usage_mark()
+        if mark == self.seen:
+            return False
+        self.seen = mark
+        for n in self.names:
+            self.info[n]["usage"] = plan_usage(Account(n))
+        return True
 
     def load(self):
         self.here = cwd_or_none()
@@ -4438,7 +5168,7 @@ class Picker:
             "plain `claude` uses it where no folder is mapped" if n == DEFAULT else "not mapped to a folder")
         if self.mode != "carry" and n == mine and self.choice.why:
             where += f" · here because: {self.choice.why}"
-        out += [_fit([("     ", ""), (who, "2")], w), _fit([("     ", ""), (usage_details(info["usage"]), "2")], w),
+        out += [_fit([("     ", ""), (who, "2")], w), _fit([("     ", ""), (usage_details(info["usage"], live_usage(Account(n)).get("error")), "2")], w),
                 _fit([("     ", ""), (f"{signin} · {token}", "2")], w), _fit([("     ", ""), (where, "2")], w), ""]
         if self.ask:
             out.append(_fit([("  ", ""), (self.ask[0], "33")], w))
@@ -4561,7 +5291,7 @@ class Picker:
     def run_windows(self):
         sys.stderr.write("\033[?25l")
         self.draw()
-        last = time.time()
+        last = polled = time.time()
         try:
             while True:
                 if not msvcrt.kbhit():
@@ -4569,6 +5299,10 @@ class Picker:
                     if self.idle and time.time() - last >= self.idle:
                         self.timed_out = True
                         return (None, None)
+                    if time.time() - polled >= 0.25:
+                        polled = time.time()
+                        if self.poll_usage():
+                            self.draw()
                     if self.width() != self.cols:
                         self.draw()
                     continue
@@ -4606,7 +5340,7 @@ class Picker:
                     if self.idle and time.time() - last >= self.idle:
                         self.timed_out = True
                         return (None, None)
-                    if self.width() != self.cols:
+                    if self.poll_usage() or self.width() != self.cols:
                         self.draw()
                     continue
                 last = time.time()
@@ -4665,7 +5399,7 @@ Switch
   cca which [folder]          which account plain `claude` uses there, and why
 
 Inside Claude (they run on this computer, so they work at a limit too)
-  /account-switch [name]      carry this conversation on to another account
+  /account-switch [name]      move this session to another account, without restarting it
   /accounts                   every account, and how much limit each has left
   /account-map [name|--off]   always use an account in this project
   /account-global [name|--off]  the account for every project without a mapping
@@ -4674,15 +5408,15 @@ Inside Claude (they run on this computer, so they work at a limit too)
   /account-add <name> [email] add an account, then carry on
   /account-rename <name> <new>  rename an account
   ! cca switch <name>         the same switch, if a client's policy hides those
-                              (Claude runs `cca switch <name> --yes` to switch on its own:
-                              nothing asks anyone, and what would is refused before the
-                              session closes; --then "<message>" is the moved session's
-                              first message, instead of "carry on where you left off")
+                              (Claude runs `cca switch <name> --yes` to switch on its own;
+                              where the session has to reopen instead, what would ask anyone
+                              is refused before it closes, and --then "<message>" is the
+                              reopened session's first message)
 
 Accounts
   cca add <name> --email E    add an account: sign in once, then a 1-year token
   cca ls                      accounts, limits left, when sign-ins and tokens end
-  cca usage [--json]          just the limits left (--json for desktop widgets)
+  cca usage [--json]          just the limits left, checked live (--json for desktop widgets)
   cca login <name>            renew the sign-in, in that account's own browser
   cca token <name> [--paste]  make a new 1-year token
   cca browser <name> [url]    open claude.ai in that account's own browser
@@ -4699,8 +5433,11 @@ mapping, the global account (cca global), then your default account
 account. `command claude` always skips cca.
 
 History, /resume and memory are shared, so /account-switch (or `claude @other
--c` from a terminal) carries a conversation on to another account: the session
-closes and reopens there, same conversation.
+-c` from a terminal) carries a conversation on to another account. On Linux the
+session goes on as the other account without restarting; elsewhere, and for
+your default account, it closes and reopens there. Either way Claude Code asks
+once before the conversation moves: choose "Copy to <account> and continue".
+CCA_SEATS=0 makes every switch reopen the session.
 
 A sign-in lasts about a month. The 1-year token keeps an account working after
 that (chats only: Claude in Chrome and claude.ai connectors need the sign-in).

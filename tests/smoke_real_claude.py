@@ -219,7 +219,10 @@ try:
     check("real auth status runs in the account", r.returncode in (0, 1) and st.get("loggedIn") is False,
           r.stdout[-300:] + r.stderr[-300:])
     if "configDirectory" in st:
-        check("configDirectory is the account's", st["configDirectory"] == str(cfg), st["configDirectory"])
+        # on Linux the session runs in a seat: a link to the account's folder (switching in place)
+        seen = st["configDirectory"]
+        check("configDirectory is the account's (or its seat)",
+              seen == str(cfg) or ("/seats/" in seen and os.path.realpath(seen) == os.path.realpath(cfg)), seen)
     check("no ~/.claude.json written for the account", not (default / ".claude.json").exists())
 
     # 2. plugin list through the symlinked plugins folder

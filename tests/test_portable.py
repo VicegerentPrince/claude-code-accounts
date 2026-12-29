@@ -74,7 +74,8 @@ class Home:
             "HOME": str(self.home), "USERPROFILE": str(self.home),
             "PATH": str(self.bin) + os.pathsep + env.get("PATH", ""),
             "NO_COLOR": "1", "FAKE_LOG": str(self.log), "FAKE_SESSION_SLEEP": "0",
-            "CCA_CLAUDE_BIN": str(self.claude), "CCA_NO_KEYCHAIN": "1", "PYTHONIOENCODING": "utf-8",
+            "CCA_CLAUDE_BIN": str(self.claude), "CCA_NO_KEYCHAIN": "1", "CCA_OFFLINE": "1", "PYTHONIOENCODING": "utf-8",
+            "CCA_SEATS": "0",
         })
         env.update(extra)
         return env
