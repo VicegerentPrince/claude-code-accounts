@@ -2982,8 +2982,12 @@ class SeatTests(unittest.TestCase):
         self.seats.mkdir(mode=0o700)
         seat.symlink_to(self.acme)
 
+        for a in (self.acme, self.globex):
+            (a.parent / "statusline.cmd").write_text("cat")   # your own status line: here it shows what it's given
+
         def draw(limits):
-            return subprocess.run(["bash", "-c", cca.STATUSLINE_SH], input=json.dumps({"rate_limits": limits}),
+            return subprocess.run(["bash", "-c", cca.STATUSLINE_SH],
+                                  input=json.dumps({"cwd": "/w", "rate_limits": limits, "version": "2"}),
                                   text=True, capture_output=True,
                                   env={**os.environ, "CLAUDE_CONFIG_DIR": str(seat), "CCA_ACCOUNT": "acme",
                                        "CCA_ACCOUNT_DIR": str(self.acme.parent)}).stdout
@@ -2993,16 +2997,26 @@ class SeatTests(unittest.TestCase):
             return json.loads(f.read_text()) if f.exists() else None
         x = {"five_hour": {"used_percentage": 10, "resets_at": 4000}}
         y = {"five_hour": {"used_percentage": 55, "resets_at": 4100}}
-        self.assertIn("◆ acme", draw(x))
+        def given(line):
+            return json.loads(line.split("\x1b[0m", 2)[2])
+        before = draw(x)
+        self.assertIn("◆ acme", before)
+        self.assertEqual(given(before), {"cwd": "/w", "rate_limits": x, "version": "2"})
         self.assertEqual(saved(self.acme), x)
         cca._point(seat, self.globex)   # the session switched in place
-        self.assertIn("◆ globex", draw(x))
+        after = draw(x)
+        self.assertIn("◆ globex", after)
+        self.assertEqual(given(after), {"cwd": "/w", "rate_limits": {}, "version": "2"})   # acme's aren't shown as globex's
+        # until Claude Code runs it again, the mod shows the new name alone, as this will
+        label = re.match(re.search(r"^const LABEL = /(.+)/$", cca.MOD_TS, re.M).group(1), before)
+        self.assertEqual(label[2], "acme")
+        self.assertTrue(after.startswith(label[1] + "globex\x1b[0m"))
         self.assertIsNone(saved(self.globex))   # acme's figures, redrawn: not globex's
-        draw(y)                                  # a reply on globex brings its own
+        self.assertEqual(given(draw(y))["rate_limits"], y)   # a reply on globex brings its own
         self.assertEqual(saved(self.globex), y)
         self.assertEqual(saved(self.acme), x)
         cca._point(seat, self.acme)              # and back: globex's figures stay globex's
-        draw(y)
+        self.assertEqual(given(draw(y))["rate_limits"], {})
         self.assertEqual(saved(self.acme), x)
         seat.unlink()                            # lost, with Claude Code's own folder in its place
         seat.mkdir()

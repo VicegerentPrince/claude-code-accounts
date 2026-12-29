@@ -629,6 +629,9 @@ are what cca relies on:
     conversation and sends it on the new account in the same session.
   - The mod's `prompt.submit` and `turn.start` hooks run before Claude Code
     reads the sign-in, so a seat put back there is in time.
+  - After a switch, Claude Code runs the status line again with the next reply.
+    Until then the mod's `ui.render` hook on `StatusLine` shows the new account's
+    name alone: the rest of that line, such as its limits, is the old account's.
 - For the / commands:
   - Plugin folders load from `CLAUDE_CODE_PLUGIN_DIRS`. The mod's commands
     are registered with `$.command.register` and answered by a `command.run`
@@ -664,7 +667,7 @@ terminal. Nothing in them is a real account or a real conversation.
 ## Status
 
 - In daily use with eight accounts across several organisations, on Linux
-  with Claude Code 2.1.33x.
+  with Claude Code 2.1.35x.
 - `tests/smoke_real_claude.py` drives the real Claude Code in a sandbox with
   no real credentials: sign-in and token links open in the account's own
   profile, `/accounts` and `/account-switch` work through both the mod and the

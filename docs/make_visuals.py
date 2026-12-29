@@ -6,7 +6,7 @@
 It runs the real cca and the real Claude Code in a virtual terminal (pyte) and
 draws what the terminal shows with Pillow. Every account, email, figure and
 conversation here is invented. Nothing reads your own ~/.claude or your
-accounts, no model is asked anything (the accounts hold made-up keys), and
+accounts, all of it runs with the network cut off (unshare, so on Linux), and
 the throwaway home is deleted at the end.
 
 Writes docs/img/: ls.png, picker.png, accounts.png, typeahead-glo.png,
@@ -38,8 +38,11 @@ OUT = HERE / "img"
 REAL_HOME = Path.home()
 CLAUDE = shutil.which("claude", path=f"{REAL_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin")
 ZSH = shutil.which("zsh")
-if not CLAUDE or not ZSH:
-    sys.exit("Needs Claude Code (`claude`) and zsh.")
+if not CLAUDE or not ZSH or not shutil.which("unshare"):
+    sys.exit("Needs Claude Code (`claude`), zsh and unshare (Linux).")
+if "CCA_VISUALS" not in os.environ:   # once more, with no network: the made-up sign-ins never leave this computer
+    os.execvpe("unshare", ["unshare", "--user", "--map-current-user", "--net", sys.executable, *sys.argv],
+               dict(os.environ, CCA_VISUALS="1"))
 
 # ------------------------------------------------------------------ drawing
 
@@ -48,13 +51,13 @@ FONT_DIRS = ["/usr/share/fonts/jetbrains-mono-fonts", "/usr/share/fonts/truetype
 EMOJI_FONT = "/usr/share/fonts/google-noto-emoji-fonts/NotoEmoji-Regular.ttf"
 # the emoji are drawn in one colour each, from the black-and-white Noto Emoji
 EMOJI_COLOUR = {"🟢": "#84cc6a", "🟡": "#e3b341", "🔴": "#f47067", "⚪": "#c9d1d9", "✅": "#84cc6a",
-                "❌": "#f47067", "⚠": "#e3b341", "▶": "#7cb7ff", "⏸": "#8693a1", "⏵": "#8693a1"}
+                "❌": "#f47067", "⚠": "#e3b341", "▶": "#7cb7ff", "⏸": "#8693a1"}
 # block elements as the quarters of a cell they fill
 _Q = ("tl", "tr", "bl", "br")
 BLOCKS = {"█": _Q, "▀": ("tl", "tr"), "▄": ("bl", "br"), "▌": ("tl", "bl"), "▐": ("tr", "br"),
           "▘": ("tl",), "▝": ("tr",), "▖": ("bl",), "▗": ("br",), "▚": ("tl", "br"), "▞": ("tr", "bl"),
           "▛": ("tl", "tr", "bl"), "▜": ("tl", "tr", "br"), "▙": ("tl", "bl", "br"), "▟": ("tr", "bl", "br")}
-# lines that only the made-up keys cause (a real account has neither)
+# lines that only the made-up accounts cause (a real one has neither)
 NOISE = ("Remote managed settings failed", "organization's settings didn't load", "manual mode on",
          "could not be restored")
 
@@ -151,6 +154,10 @@ class Painter:
                     cells.append((x, y, ch, fgc, bold, italic))
         for x, y, ch, fgc, bold, italic in cells:
             px, py = pad + x * self.cw, y0 + y * self.ch
+            if ch[0] == "⏵":   # (before "auto mode on") in no font here: a small triangle, as a terminal shows it
+                mx, my, k = px + self.cw * 0.18, py + self.ch * 0.5, self.cw * 0.62
+                d.polygon([(mx, my - k * 0.62), (mx, my + k * 0.62), (mx + k, my)], fill=fgc)
+                continue
             if self.emoji and (ch[0] in EMOJI_COLOUR or (ord(ch[0]) not in self.has and ord(ch[0]) in self.has_emoji)):
                 d.text((px, py + (self.ch - self.size) / 2 - s), ch[0], font=self.emoji,
                        fill=EMOJI_COLOUR.get(ch[0], "#c9d1d9"))
@@ -309,14 +316,12 @@ for f in binp.iterdir():
 NOW = time.time()
 DAY = 86400
 version = (subprocess.run([CLAUDE, "--version"], capture_output=True, text=True).stdout.split() or ["0"])[0]
-KEY = "sk-ant-api03-" + "Q" * 86 + "AA"     # made up; never used for a request
 ENV = {"HOME": str(home), "PATH": f"{binp}:{os.path.dirname(CLAUDE)}:/usr/bin:/bin", "TERM": "xterm-256color",
        "COLORTERM": "truecolor", "LANG": "C.UTF-8", "CCA_CHROME": "google-chrome", "DISABLE_AUTOUPDATER": "1",
        "CCA_CLAUDE_BIN": CLAUDE, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "SHELL": ZSH,
-       "ANTHROPIC_API_KEY": KEY, "USER": "you"}
+       "CCA_OFFLINE": "1", "USER": "you"}
 
 base_json = {"hasCompletedOnboarding": True, "theme": "dark", "lastOnboardingVersion": version,
-             "customApiKeyResponses": {"approved": [KEY[-20:]], "rejected": []},
              "projects": {str(home / "work"): {"hasTrustDialogAccepted": True}}}
 (default / "settings.json").write_text(json.dumps({"statusLine": {"type": "command", "command": str(binp / "statusline")}}))
 (home / ".claude.json").write_text(json.dumps(dict(base_json, oauthAccount={"emailAddress": "you@example.com"})))
@@ -330,48 +335,55 @@ def cca(*args):
     return r
 
 
-ACCOUNTS = {   # name: email, organisation, sign-in days left, token?, 5h used, week used, seen hours ago
-    "acme": ("ops@acme.example", "Acme Inc", 26, True, 91, 5, 0.2),
-    "globex": ("dev@globex.example", "Globex", 29, True, 0, 29, 3),
-    "initech": ("peter@initech.example", "Initech", 3, False, None, None, None),
+ACCOUNTS = {   # name: email, organisation, days left of the sign-in (None: on its token) and the token, 5h and week used, hours ago
+    "acme": ("ops@acme.example", "Acme Inc", 26, 361, 91, 5, 0.1),
+    "globex": ("dev@globex.example", "Globex", 9, 344, 0, 29, 3),
+    "initech": ("peter@initech.example", "Initech", None, 311, 36, 62, 0.1),
 }
 
 
-def usage(path, five, week, ago):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
-        "five_hour": None if five is None else {"used": five, "resets_at": int(NOW + 2.3 * 3600)},
-        "seven_day": None if week is None else {"used": week, "resets_at": int(NOW + 4.6 * DAY)},
-        "updated": int(NOW - ago * 3600)}))
+def usage(folder, five, week, ago):
+    """An account's limits, the way cca keeps Anthropic's last answer."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "usage.json").write_text(json.dumps({
+        "five_hour": {"used": five, "resets_at": int(NOW + 2.3 * 3600)},
+        "seven_day": {"used": week, "resets_at": int(NOW + 4.6 * DAY)},
+        "updated": NOW - ago * 3600, "error": None, "retry": 0, "checked": NOW - ago * 3600}))
+
+
+def signed_in(folder, days, token=None):
+    """A made-up sign-in as Claude Code saves it, or the 1-year token in its place."""
+    o = {"accessToken": token or "sk-ant-oat01-" + "Y" * 92 + "AA", "refreshToken": None if token else "sk-ant-ort01-" + "X" * 92 + "AA",
+         "expiresAt": int((NOW + (days * DAY if token else 7 * 3600)) * 1000), "subscriptionType": "max",
+         "scopes": ["user:inference"] if token else ["user:inference", "user:mcp_servers", "user:profile", "user:sessions:claude_code"]}
+    if not token:
+        o["refreshTokenExpiresAt"] = int((NOW + days * DAY) * 1000)
+    (folder / ".credentials.json").write_text(json.dumps({"claudeAiOauth": o}))
+    (folder / ".credentials.json").chmod(0o600)
 
 
 try:
-    for name, (email, org, days, token, five, week, ago) in ACCOUNTS.items():
+    for name, (email, org, days, year, five, week, ago) in ACCOUNTS.items():
         cca("add", name, "--email", email, "--no-login")
         a = home / ".claude-accounts" / "accounts" / name
+        ids = {"accountUuid": str(uuid.uuid4()), "organizationUuid": str(uuid.uuid4())}
         (a / "claude" / ".claude.json").write_text(json.dumps(dict(
-            base_json, oauthAccount={"emailAddress": email, "organizationName": org})))
-        if token:
-            (a / "token").write_text("sk-ant-oat01-" + "Z" * 90 + "AA")
-            (a / "token").chmod(0o600)
-            meta = json.loads((a / "account.json").read_text())
-            meta["token"] = {"created": NOW - 2 * DAY, "expires": NOW + 363 * DAY, "verified": True, "valid_for": "1 year"}
-            (a / "account.json").write_text(json.dumps(meta))
-        if five is not None or week is not None:
-            usage(a / "cache" / "summit" / "claude-usage.json", five, week, ago)
-    usage(home / ".cache" / "summit" / "claude-usage.json", 38, 20, 0.1)
+            base_json, oauthAccount={"emailAddress": email, "organizationName": org, **ids})))
+        token = "sk-ant-oat01-" + name[0].upper() * 92 + "AA"
+        (a / "token").write_text(token)
+        (a / "token").chmod(0o600)
+        meta = json.loads((a / "account.json").read_text())
+        meta["token"] = {"created": NOW - (365 - year) * DAY, "expires": NOW + year * DAY, "verified": True,
+                         "checked": NOW, "valid_for": "1 year"}
+        (a / "account.json").write_text(json.dumps(meta))
+        signed_in(a / "claude", days or year, None if days else token)
+        usage(a / "cache" / "cca", five, week, ago)
+    signed_in(default, 20)
+    usage(home / ".claude-accounts" / "cache" / "default", 38, 20, 0.1)
     cca("rename", "default", "personal")
     cca("map", "acme", str(work))
     cca("map", "globex", str(home / "work" / "globex-api"))
     cca("setup-shell")
-
-    def signed_in(acct_claude, days):
-        (acct_claude / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
-            "accessToken": "made-up", "refreshToken": "made-up", "refreshTokenExpiresAt": int((NOW + days * DAY) * 1000),
-            "subscriptionType": "max"}}))
-    signed_in(default, 20)
-    for name, v in ACCOUNTS.items():
-        signed_in(home / ".claude-accounts" / "accounts" / name / "claude", v[2])
 
     OUT.mkdir(exist_ok=True)
     P = Painter(2.0)
@@ -412,15 +424,8 @@ try:
     t.keys("q")
     t.close()
 
-    # 3. inside Claude: a conversation on acme, /accounts, then /account-switch to globex.
-    #    The sessions run on made-up keys, so they hold the sample conversation below and
-    #    nothing is sent to a model. acme and globex use their (made-up) 1-year tokens.
-    # They start on their tokens (no sign-in file at that moment); the sign-in file comes back
-    # once each has started, so /accounts shows them as they'd really be.
-    def creds(name):
-        return home / ".claude-accounts" / "accounts" / name / "claude" / ".credentials.json"
-    for name in ACCOUNTS:
-        creds(name).rename(creds(name).with_suffix(".bak"))
+    # 3. inside Claude: a conversation on acme, /accounts, then /account-switch to globex, which the
+    #    same session goes on as. It holds the sample conversation below; nothing is sent to a model.
     sid = str(uuid.uuid4())
     proj = default / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(work))
     proj.mkdir(parents=True, exist_ok=True)
@@ -441,7 +446,7 @@ try:
         if role == "user":
             e["message"] = {"role": "user", "content": text}
         else:
-            e["message"] = {"id": "msg_" + u[:8], "type": "message", "role": "assistant", "model": "claude-sonnet-5-5",
+            e["message"] = {"id": "msg_" + u[:8], "type": "message", "role": "assistant", "model": "claude-sonnet-5-6",
                             "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
                             "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
         lines.append(json.dumps(e))
@@ -455,8 +460,6 @@ try:
     os.write(t.fd, (sid + "\r").encode())
     t.expect("Claude account: acme", 40)
     t.expect("idempotency", 40)
-    for name in ACCOUNTS:
-        creds(name).with_suffix(".bak").rename(creds(name))
     t.settle(1.5, 30)
     t.wait(1.5)
     t.keys("/accounts", 0.09)
@@ -472,11 +475,9 @@ try:
     t.keys("glo", 0.12)
     t.wait(1.2)
     P.framed(P.terminal(t.snap(), "claude · /account-switch")).convert("RGB").save(OUT / "typeahead-glo.png", optimize=True)
-    creds("globex").rename(creds("globex").with_suffix(".bak"))   # it starts on its token
     t.keys("bex\r", 0.12)
-    t.expect("Claude account: globex", 40)
-    t.expect("idempotency", 40)
-    creds("globex").with_suffix(".bak").rename(creds("globex"))
+    t.expect("This session runs on globex now", 20)
+    t.expect("◆ globex", 5)           # and the status line says so at once
     t.settle(1.5, 30)
     t.wait(3.0)
     frames = list(t.frames)
@@ -494,10 +495,10 @@ try:
         dur = max(40, min(4000, int((nxt - ts) * 1000)))
         if imgs and dur < 40:
             continue
-        imgs.append(P1.framed(P1.terminal(snap, "claude · /account-switch keeps the conversation"), 28).convert("RGB"))
+        imgs.append(P1.framed(P1.terminal(snap, "claude · /account-switch keeps the session"), 28).convert("RGB"))
         durs.append(dur)
     imgs[0].save(OUT / "switch.webp", save_all=True, append_images=imgs[1:], duration=durs, loop=0,
-                 quality=82, method=6)
+                 quality=82, method=4)
     imgs[-1].save(OUT / "switched.png", optimize=True)
     print(f"{len(imgs)} frames in switch.webp")
 finally:

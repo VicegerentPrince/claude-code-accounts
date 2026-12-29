@@ -2163,7 +2163,8 @@ STATUSLINE_SH = r"""#!/usr/bin/env bash
 # with the last figures it has, hours after the reply that brought them.
 # A session in a seat (Linux) can switch accounts without closing: the seat
 # says which account it's on now, and the figures it had before the switch
-# stay with the account before, until a reply on the new one brings its own.
+# stay with the account before: your status line gets none until a reply on the
+# new one brings its own.
 cfg=${CLAUDE_CONFIG_DIR-} acct_dir=${CCA_ACCOUNT_DIR-} name=${CCA_ACCOUNT-} seat=
 case $cfg in */seats/[0-9]*)
   if [ -L "$cfg" ] && t=$(readlink -f -- "$cfg"); then seat=$cfg acct_dir=${t%/*} name=${acct_dir##*/}
@@ -2182,7 +2183,7 @@ if [ -n "$acct_dir" ] && [[ $input =~ $re ]]; then
     seen_file="${seat%/*}/.${seat##*/}.seen" seen= nl=$'\n'
     { IFS= read -r -d '' seen < "$seen_file"; } 2>/dev/null
     if [ -n "$seen" ] && [ "${seen#*"$nl"}" = "$limits" ]; then
-      [ "${seen%%"$nl"*}" = "$acct_dir" ] || limits=
+      [ "${seen%%"$nl"*}" = "$acct_dir" ] || { none='{}'; input=${input/"$limits"/$none}; limits=; }
     else
       ( umask 077; printf '%s\n%s' "$acct_dir" "$limits" > "$seen_file.$$" && mv -f -- "$seen_file.$$" "$seen_file" ) 2>/dev/null
     fi
@@ -2599,6 +2600,23 @@ async function seated($: any): Promise<void> {
   }
 }
 
+// Claude Code runs the status line again when a reply comes in, so after a switch in
+// place the line is still the account before's: its name, and perhaps its limits. Until
+// it runs again, the name of the account the seat leads to stands there alone.
+const LABEL = /(\x1b\[1;38;2;185;163;245m◆ )([^\x1b\n]*)/
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function seatedOn($: any): Promise<string> {
+  try {
+    const dir: string | undefined = await $.env.get('CLAUDE_CONFIG_DIR')
+    if (!dir || !/\/seats\/\d+$/.test(dir)) return ''
+    const at = await $.fs.stat(dir, { resolve: true })
+    return /\/accounts\/([^/]+)\/claude$/.exec(at.realPath ?? '')?.[1] ?? ''
+  } catch {
+    return ''
+  }
+}
+
 // A sign-in that ended all the same, in the middle of a turn: cca puts the token
 // in and the session carries on, once in ten minutes at most, and not when
 // another turn has started meanwhile.
@@ -2682,6 +2700,12 @@ export const register: Register = on => {
     return res
   })
 
+  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
+    const label = LABEL.exec(e.props.text ?? '')
+    const name = label ? await seatedOn($) : ''
+    return next(label && name && name !== label[2] ? { ...e, props: { ...e.props, text: `${label[1]}${name}\x1b[0m` } } : e)
+  })
+
   on('prompt.autocomplete', async ($, e, next) => {
     const res = await next(e)
     const m = /^\/(account-[a-z]+)(\s+)?(\S*)$/.exec(e.text.slice(0, e.cursor))
@@ -2722,6 +2746,7 @@ export const register: Register = on => {
         r = await cca([...ask.then, picked ? picked.value : answer.trim()])
       }
       void refresh($)
+      try { $.ui.invalidate('ui.render') } catch { /* the status line catches up with the next reply */ }
       const text = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join('\n')
       return { text: text || `cca stopped (exit ${r.exitCode}).`, isTextDisplayOnly: true }
     })
