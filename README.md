@@ -7,7 +7,7 @@ from one account to another without logging out.**
 ![Python 3.9+, standard library only](https://img.shields.io/badge/python-3.9%2B%20stdlib-informational)
 ![Linux · macOS · Windows](https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey)
 [![tests](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml/badge.svg)](https://github.com/VicegerentPrince/claude-code-accounts/actions/workflows/tests.yml)
-![Tests: 212](https://img.shields.io/badge/tests-212%20passing-brightgreen)
+![Tests: 276](https://img.shields.io/badge/tests-276%20passing-brightgreen)
 
 ![/account-switch moves a running conversation from acme to globex: same history, other account](docs/img/switch.webp)
 
@@ -33,15 +33,23 @@ place. `cca` fixes that:
   `claude` in that folder always uses acme. Everywhere else nothing changes.
 - **Accounts side by side.** Sessions on different accounts run at the same
   time without touching each other.
-- **Every limit at a glance.** `cca ls` and `/accounts` show each account's
-  5-hour and weekly limit left, and when its sign-in ends.
+- **Every limit at a glance.** `cca ls`, the picker and `/accounts` show what's
+  left of each account's 5 hours and week as bars, the most left first. A
+  session says so when its account is down to 10%.
+- **Work goes on when the internet comes back.** After a dropped connection
+  Claude Code waits for someone to type "continue". cca notices when the
+  connection is back and says it for you.
+- **Your own Chrome, on every account.** After one `cca chrome`, Claude works on
+  the sites you're signed in to, also on a 1-year token, where Claude in Chrome
+  is off. Nothing to allow each time, a broken connection mends itself, and a
+  continued conversation finds its tabs again.
 - **/ commands that work even at a limit.** `/account-switch`, `/accounts`,
   `/account-map` and the others run on your computer, not the model, with
-  typeahead, arrow-key lists and "did you mean" for typos.
+  typeahead, a list for the arrow keys and "did you mean" for typos.
 
 One Python file, standard library only. Linux and macOS (zsh or bash), and Windows (PowerShell).
 
-![cca ls: every account with its limits left, email, sign-in, 1-year token and folders](docs/img/ls.png)
+![cca ls: every account with a bar for its 5 hours and one for its week, when they reset, its email, plan, sign-in, 1-year token and folders](docs/img/ls.png)
 
 ## How it compares
 
@@ -92,6 +100,7 @@ in its own browser profile: Chrome, Chromium, Brave, Edge or Firefox.
 | 1-year token | read off the screen | read off the screen | Claude shows it and you paste it |
 | The token takes over | before the sign-in ends, in open sessions too | once the sign-in has ended, in new sessions | once the sign-in has ended, in new sessions |
 | Shared folders | symbolic links | symbolic links | symbolic links with Developer Mode; otherwise junctions and hard links (no admin needed) |
+| Claude in your own Chrome (`cca chrome`) | in a window of its own | in a window of its own (not tried with a real Chrome yet) | behind your own tabs (not tried with a real Chrome yet) |
 
 The test suite runs on all three on every push (the badge at the top).
 
@@ -125,6 +134,7 @@ acme` renews both with one code.
 | No question when a conversation moves to another account | `cca question --off` ([why it asks](#claude-codes-question)) |
 | To know which account plain `claude` uses here, and why | `cca which` |
 | Every account, its limits left, and when its sign-in ends | `cca ls` (or `/accounts` inside Claude) |
+| Claude in your own Chrome, on every account | `cca chrome` ([more](#claude-in-your-own-chrome)) |
 | To rename an account | `cca rename acme acme-old` |
 | Your own account, with no cca involved | `command claude` |
 
@@ -154,23 +164,11 @@ Your default account's sessions look exactly as before.
 
 Run `cca` (or `claude @`):
 
-![The picker: arrow keys over the accounts, with the chosen one's details below](docs/img/picker.png)
+![The picker: this folder's account on top, the others below with the most left first, and the chosen one's details](docs/img/picker.png)
 
-```
-  Claude account for ~/work/acme-site
-
-   1 ◆ default  5h 62% · week 80% left             you@example.com        signed in · 20 days left · 2 running
- ❯ 2 ◆ acme     5h 9% · week 95% left              ops@acme.com           signed in · 26 days left   ← here
-   3 ◆ globex   5h 100% · week 71% left (3 h ago)  dev@globex.io          signed in · 3 days left
-   4 ◆ initech  5h 64% · week 38% left             peter@initech.example  1-year token · 311 days left
-
-     ops@acme.com · Acme Inc · team
-     limits: 5-hour 9% left (resets 16:30) · weekly 95% left (resets Thu 09:00) · as of 12 min ago
-     sign-in until Dec 28 (26 days left) · 1-year token until Nov 30 2027, which takes over by itself
-     plain `claude` uses it in ~/work/acme · here because: folder ~/work/acme
-
-  enter start   c continue last chat   r resume a chat   m always here   l sign in   q quit
-```
+This folder's account is on top. The others follow with the most left first (the
+bold figure is the limit that runs out first), and those that need a sign-in come
+last. A bar is green from 50% left, yellow from 20%, and red below that.
 
 | Key | Does |
 |---|---|
@@ -185,17 +183,21 @@ Run `cca` (or `claude @`):
 
 ## Inside Claude: the / commands
 
-![/accounts inside Claude Code: a table of every account, its limits left and sign-in](docs/img/accounts.png)
+![/account-switch inside Claude Code: every account with its bars, and the chosen one's details](docs/img/accounts.png)
 
-Type `/account-switch` and a letter or two, and the typeahead lists the
-matching accounts with their limits:
+`/account-switch` (or `/accounts`) opens this list. Move with ↑ ↓, Enter switches,
+Esc closes it, and a digit takes that account at once. It comes while Claude is
+working, too.
 
-![Typeahead for /account-switch showing globex with 100% of its 5-hour limit left](docs/img/typeahead-glo.png)
+If you know the name, you don't need the list. The typeahead shows the accounts
+with their limits, and a letter or two narrows it:
+
+![The typeahead after /account-switch: globex, personal and initech, each with its bars](docs/img/typeahead.png)
 
 | Command | Does |
 |---|---|
 | `/account-switch [name]` | moves this conversation to another account |
-| `/accounts` | every account, its limits left, and which one this conversation is on |
+| `/accounts` | the same list: every account, what's left, and which one this conversation is on |
 | `/account-map [name \| --off]` | always use an account in this project |
 | `/account-global [name \| --off]` | the account for every project without a mapping |
 | `/account-use [name \| --off]` | this terminal's account, for the sessions after this one |
@@ -203,17 +205,11 @@ matching accounts with their limits:
 | `/account-add <name> [email]` | adds an account, then carries on |
 | `/account-rename <name> <new>` | renames an account |
 
-- **Suggestions as you type:** after `/account-switch ` (and map, global,
-  use, login), the typeahead lists your accounts with their limits and
-  sign-in, the most limit left first and the ones that need a sign-in last. Type
-  a letter or two to narrow it.
-- **Arrow keys:** give no name and Claude asks with an arrow-key list. More
-  than four accounts go in pages, with "More accounts…" at the bottom.
-- **A wrong name** (`/account-switch ambx`) asks "There's no account called
-  'ambx'" with the closest names first. In a terminal, cca says
-  `Did you mean 'acme'?`.
-- Output is drawn as Markdown: ✅ done, ⚠️ warnings, ❌ errors, account names
-  in bold, and `/accounts` as a table with 🟢 🟡 🔴 for limits and sign-ins.
+- **No name, and there's the list**, for map, global, use and login as well. Where
+  nothing can be drawn (your phone, on Remote Control), Claude asks instead, with
+  three accounts at a time.
+- **A wrong name** (`/account-switch globx`) opens it on the closest one: "There's
+  no account called 'globx'." In a terminal, cca says `Did you mean 'globex'?`.
 
 They run on your computer, not through Claude. They answer at once, also while
 Claude is working, use none of your limit, and still work when the account is at
@@ -230,7 +226,8 @@ MCP servers, `/effort` and the permission mode all stay (on Linux; see "When it
 reopens instead").
 
 ```
-✓ This session runs on 'globex' now (5h 80% · week 95% left).
+❯ /account-switch globex
+  ◆ globex    5 hours  ━━━━━━━━━━━─  95%    week  ━━━━━━━━━━──  83%
 ```
 
 **In the middle of work.** Type it while Claude is working. The step it's on
@@ -245,6 +242,22 @@ Claude carries on where it was. Without that, Claude Code would wait for the old
 account's limit to reset ("Continuing automatically at …"; that line stays until
 you press Esc, and does nothing any more). cca sends nothing if you've typed
 something in the meantime.
+
+**Before that.** At 10% of the 5 hours or the week, one row over the prompt says
+so, once for each limit, if another account has more left:
+
+```
+◆ acme has 9% of its 5 hours left, resets in 2h 18m     0: other accounts
+```
+
+At the limit it offers the account with the most left:
+
+```
+◆ acme is at its limit     1: go on with globex 95% left     2: all accounts
+```
+
+The digit works while the prompt is empty. cca doesn't switch by itself: which
+account the work goes to is up to you.
 
 <a name="claude-codes-question"></a>
 **Claude Code's question.** Since 2.1.339, Claude Code checks whose a
@@ -316,21 +329,8 @@ Keychain, filed under the folder), a session started before seats or before
 working, cca doesn't close a session: it says what it would take and leaves the
 work alone.
 
-With no name, Claude asks which account, the ones with the most limit left
-first and the ones that need a sign-in last:
-
-```
- This conversation is on 'acme' (5h 0% · week 40% left). Carry it on to which account?
- ❯ 1. globex · 5h 80% · week 95% left (3 h ago) · signed in · 26 days left
-   2. default · 5h 9% · week 60% left · signed in · 20 days left
-```
-
-With more than four other accounts, it shows three at a time, and "More
-accounts…" goes on to the next ones. When there's only one to show, "All accounts,
-in the terminal" stands below it: that opens the full picker above, with every
-account's details. Enter carries the conversation on there, `l` renews a sign-in
-first, and `q` goes back to the conversation where it was.
-An account whose sign-in has ended offers to sign in on the spot either way.
+An account whose sign-in has ended, with no token to take over, is last in the
+list and says so. Enter there signs in first and then switches.
 
 Good to know:
 
@@ -399,6 +399,22 @@ started from a terminal with cca's shell setup (`claude`, `claude @name` or
 `cca`). Anywhere else, like an IDE or `command claude`, the command tells you
 what to type instead: `/exit`, then `claude @globex --resume <id>`.
 
+### When the connection drops
+
+Claude Code stops when the connection goes in the middle of an answer, or gives up
+after about three minutes of trying. Then it waits for someone to type "continue".
+cca looks for the connection every few seconds and, once it's back, has Claude
+carry on where it left off:
+
+```
+◆ The connection dropped. Claude carries on by itself once it's back.     1: leave it stopped
+```
+
+It says that once, not when you've sent something in the meantime, and not while
+there's text in your prompt. When the connection drops again before Claude has got
+anywhere, the next time takes longer (a second at first, half an hour at the end).
+After ten of those it's up to you.
+
 ### Where the / commands come from
 
 **cca's mod** (a small plugin) is loaded into every session cca starts. It
@@ -419,13 +435,12 @@ deletes cca's.
 
 ### Limits left
 
-`cca ls`, `cca usage`, `/accounts`, the `/account-switch` choice and both pickers
-show how much of each account's 5-hour and weekly limits is left, like
-`5h 9% · week 95% left`. cca asks Anthropic, with the same request Claude Code's
-`/usage` makes, so the figures count everything the account did: on claude.ai,
-on your phone, on other computers and in sessions cca didn't start. An answer
-is reused for a minute. The pickers show what cca already has at once and update
-each row as its answer lands.
+`cca ls`, `cca usage`, the picker and the lists inside Claude show how much of each
+account's 5 hours and week is left, and when each starts over. cca asks Anthropic,
+with the same request Claude Code's `/usage` makes, so the figures count
+everything the account did: on claude.ai, on your phone, on other computers and in
+sessions cca didn't start. An answer is reused for a minute. The lists show what
+cca already has at once and update each row as its answer lands.
 
 The check runs in a small process of its own (`cca usage --check`), so Ctrl-C,
 quitting a picker or starting Claude never interrupts it. An account's access
@@ -446,7 +461,7 @@ minutes, and not while a limit is used up. Desktop
 widgets (`cca usage --json`) never cause one: they show what the last reply said.
 
 When an account can't be checked (offline, its sign-in ended), cca shows the
-newest figures it has, with their age, like `(3 h ago)`, and `cca usage` says
+newest figures it has, with their age, like `3 h ago`, and `cca usage` says
 why. Those come from the status line: Claude Code hands it the limits each reply
 came with, and cca's status-line wrapper (which runs your own status line, if
 you have one) keeps them in the account's folder. It rewrites them only when
@@ -500,23 +515,14 @@ Windows below):
 What to know before you make one:
 
 - **Claude in Chrome, claude.ai connectors, artifacts and Remote Control need a
-  normal sign-in**, so they're off while an account is on its token. `cca login
-  acme` brings them back for about 25 days, with a code. If you use Chrome a lot,
-  keep one account whose codes reach you on a normal sign-in and start that work
-  there (`claude @me`). Claude Code decides about Chrome when a session starts, so
-  a conversation from a token account gets it with `/exit` and `claude @me -c`, not
-  with `/account-switch`. Ask for Chrome on a token, and Claude tells you this
-  (except on a Team or Enterprise account, where cca can't let Claude know).
-- **Your own Chrome works on a token too, another way.** Install Microsoft's
-  [playwright-cli](https://github.com/microsoft/playwright-cli) with its skill, and
-  its [extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)
-  in the Chrome profile Claude should use (Microsoft's: the store has others with
-  similar names). It needs no claude.ai sign-in. When it's installed, cca tells
-  Claude to use it in sessions on a token, in the profile that has the extension:
-  you click Allow in Chrome within a minute and a half. Each session gets a
-  connection of its own that ends after half an hour without a command. Allowing one
-  lets that session read the whole browser profile, so allow only what you'd do
-  yourself.
+  normal sign-in**, so they're off while an account is on its token. For Chrome
+  there's [`cca chrome`](#claude-in-your-own-chrome), which works on a token too.
+  For the others, `cca login acme` brings them back for about 25 days, with a code.
+  Or keep one account whose codes reach you on a normal sign-in, and take a
+  conversation there with `/exit` and `claude @me -c`: Claude Code decides about
+  some of them when a session starts, so `/account-switch` isn't enough. Ask for one
+  of them on a token, and Claude tells you this (except on a Team or Enterprise
+  account, where cca can't let Claude know).
 - The rest stays. Side by side on Claude Code 2.1.358, a token session had the
   same model, plan, limits, plugins, agents and advisor as a normal one, and voice
   dictation works.
@@ -536,6 +542,66 @@ after that offers to sign in on the spot. You hear about it before that: a week,
 3 days, a day and 3 hours ahead, the session you're typing in says so, once, for
 every account and not just its own. The same goes for a token whose year is
 ending (a month, a week and a day ahead).
+
+## Claude in your own Chrome
+
+Claude can work in the Chrome you use every day, on the sites you're signed in to,
+on every account and in a conversation that moves between them. Microsoft's browser
+server does the work, through Microsoft's extension. cca connects the two for each
+session and keeps the connection going.
+
+To set it up, once:
+
+1. `npm install -g @playwright/cli@latest` (it needs [Node.js](https://nodejs.org)).
+2. In the Chrome profile Claude should use, add Microsoft's
+   [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm).
+   The store has others with similar names.
+3. `cca chrome`. The extension's page opens. Copy the key there and paste it.
+
+Every session cca starts from then on has it. Say "check the order in my Chrome",
+and:
+
+- **Claude opens a window of its own**, with its tabs in a group named after your
+  folder. It comes to the front once, when it opens. After that you go on working in
+  yours. On Windows its tabs open behind the ones in your window instead. To hand
+  Claude a tab of yours, drag it into the group.
+- **There's nothing to allow in Chrome.** Looking at a page needs no permission in
+  Claude Code either. Opening one, clicking and typing go by the session's permission
+  mode, like everything else.
+- **A broken connection mends itself** with Claude's next step, in the tab it was in.
+  A step that may have happened already isn't repeated: Claude looks first.
+- **A page that hangs holds up only its own tab.** Claude gives up on a step there
+  after 20 seconds and says so. Its other tabs go on.
+- **A tab you close stays closed.** Claude is told, and does nothing in another tab
+  instead.
+- **`/account-switch` takes it along**: same connection, same tabs.
+- **When the session ends, so does the connection.** Nothing keeps running. The tabs
+  stay until you close them, and `claude -c` finds them again. Every conversation has
+  its own.
+- **With more than one profile set up**, Claude asks which one, once in each
+  conversation.
+
+`cca chrome` says what's set up, `cca chrome --check` tries the connection, and `cca
+chrome --off` ends it.
+
+Before you do:
+
+- **Claude can see and do there what you can**, on every site that profile is signed
+  in to. If that's too much, make a Chrome profile for Claude alone.
+- **cca keeps the key in `~/.claude-accounts/chrome.json`**, readable only by you.
+  Any program you run could use it to work in that profile, without asking. Don't
+  set this up on a computer other people have a login on: the key is in the command
+  that opens Chrome, and they can see that. "Rotate token" on the extension's page
+  makes the old key worthless.
+- Sessions that were open before get it with `/exit` and `claude -c`.
+- When another extension puts a frame of its own into a page, Chrome cuts Claude off
+  from that tab. Claude says so. Setting that extension to work "On click" helps.
+- Chrome puts tabs to sleep when nobody has looked at them for hours, and when it's
+  restarted. Claude opens those again by their address. What was typed there is gone.
+
+Without `cca chrome`, cca tells Claude about playwright-cli in sessions on a token,
+when it's installed. That works in the same profile, but you click Allow in Chrome
+for every connection.
 
 ## What's shared and what isn't
 
@@ -612,6 +678,9 @@ because Claude would then write an account's changes into your own settings.
                              whether this Claude Code takes a token saved as a sign-in, and
                              whether it loads the mod
   cache/told.json            which accounts' last days a session has already mentioned
+  chrome.json                `cca chrome`: the extension's key for each Chrome profile (mode 600)
+  cache/chrome/              each conversation's tab group in Chrome and its tabs' addresses, for
+                             `claude -c` (gone after a month without use)
   accounts/<name>/
     account.json             email, organisation, plan, token dates (no secrets)
     claude/                  the account's Claude config folder (CLAUDE_CONFIG_DIR)
@@ -636,8 +705,8 @@ python3 tests/smoke_real_claude.py
 This runs the real Claude Code through cca in a throwaway home with made-up
 credentials. It takes about two minutes. Nothing opens, nothing reaches a
 model, and it cleans up after itself. Step 8 types the / commands into a real
-session and switches a conversation back and forth. If something fails, these
-are what cca relies on:
+session and switches a conversation back and forth, and the mod's own tests run in
+Claude Code's test runner. If something fails, these are what cca relies on:
 
 - `claude auth status --json` reports `loggedIn`, `email`, `orgName` and
   `loginExpiresAt`.
@@ -709,6 +778,13 @@ are what cca relies on:
   - Hooks and `!` lines see `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID`.
   - A session that gets SIGTERM saves the conversation, puts the terminal back
     as it was, and exits.
+  - The lists are a pane of the mod's: `$.ui.open` (`placement: 'full'` for the whole
+    window), drawn by a `ui.render` hook on `Pane`, with a `Button` for each account.
+    The row over the prompt is one on `AbovePrompt`, and a `Button` with a `hotkey`
+    takes its digit while the prompt is empty. `session.measure` brings the limits
+    of each reply.
+  - A turn that a dropped connection ends has the error `server_error` and no
+    `apiErrorStatus`. `$.http.fetch` tells whether the connection is back.
   - `claude --resume <id>` finds a conversation another account's session
     saved, since `projects/` is shared. `claude --resume <id> "<message>"`
     sends the message as the first prompt, so Claude answers without anyone
@@ -716,6 +792,23 @@ are what cca relies on:
   - A folder trusted on a parent folder (`projects[<parent>].hasTrustDialogAccepted`
     in `.claude.json`) counts as trusted, but inside a git repository only up
     to the repository's top folder (the nearest one with a `.git`).
+- For your own Chrome:
+  - Claude Code starts the MCP server in the mod's `.mcp.json` with each session, on
+    every account, without asking. It stays through an account switch and ends with
+    the session. Its tools are called `mcp__plugin_cca_chrome__…`, and it gets
+    `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PROJECT_DIR`. The mod's `tool.check` hook
+    lets Claude look at a page without a question.
+  - Microsoft's server is `playwright/cli.js mcp` in the playwright-cli package:
+    `--cdp-endpoint extension://chrome/<profile>`, `--session-name`,
+    `--resume-session` and `--init-page`, with the key in
+    `PLAYWRIGHT_MCP_EXTENSION_TOKEN`. After an update of it, `cca chrome --check`
+    shows whether it still connects.
+  - The script in `--init-page` reaches into that server's own objects for two
+    things. One is the number Chrome gave each tab, which finds Claude's tab again
+    when two have the same address. The other is a page that "back" brings out of
+    Chrome's back/forward cache: the server's own browsers start without that cache,
+    and it loses such a page in yours. Where another version lacks those parts, tabs
+    are found by their address, and such a page stays as the server leaves it.
 
 ## Tests
 
@@ -723,9 +816,13 @@ are what cca relies on:
 python3 -m unittest discover -s tests -v
 ```
 
-212 tests run against a fake `claude` (`tests/fake_claude.py`) and stub
-browsers, in a throwaway home folder. They don't use the network or touch your
-real setup.
+276 tests run against a fake `claude` (`tests/fake_claude.py`), stub browsers and a
+stand-in for Microsoft's browser server (`tests/fake_browser_server.py`), in a
+throwaway home folder. They don't use the network or touch your real setup. One of
+them needs Node.js: it plays through how long Claude's steps in Chrome wait
+(`tests/chrome_page_test.js`). The 22
+tests of the mod (`tests/mod.test.ts`) need the real Claude Code, so
+`tests/smoke_real_claude.py` runs them.
 
 ## Pictures
 
@@ -743,6 +840,7 @@ terminal. Nothing in them is a real account or a real conversation.
   the command files where the mod is refused, the conversation carries on on the
   other account, and the folder's trust comes along. Run it after a Claude Code
   upgrade.
+- `cca chrome` is new, and has been tried with the real Chrome on Linux only.
 - macOS and Windows: the unit tests pass on both in CI (`tests/test_portable.py`
   runs the same on all three systems). Daily use so far is on Linux, so
   reports from Mac and Windows users are very welcome.
@@ -758,8 +856,11 @@ the account's owner at claude.ai/settings/claude-code.
 **Does it send anything anywhere?** Only to Anthropic, as the account in
 question. cca asks for each account's limits (renewing its sign-in for that, as
 Claude Code does; `CCA_OFFLINE=1` turns it off), and tries a 1-year token with one
-word before using it. The rest is Claude Code talking to Anthropic as it always
-does.
+word before using it. After a dropped connection it knocks on the address Claude
+Code sends its messages to, without a sign-in, to see whether it's back. The rest is
+Claude Code talking to Anthropic as it always does. (With `cca chrome`, the browser
+server runs on your computer. What Claude reads on a page goes to Anthropic, like
+everything it reads.)
 
 **Will it touch my own `~/.claude`?** Your default account is left exactly as
 it is. Only if your Claude Code doesn't load cca's mod does cca add its / command

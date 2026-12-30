@@ -9,7 +9,7 @@ conversation here is invented. Nothing reads your own ~/.claude or your
 accounts, all of it runs with the network cut off (unshare, so on Linux), and
 the throwaway home is deleted at the end.
 
-Writes docs/img/: ls.png, picker.png, accounts.png, typeahead-glo.png,
+Writes docs/img/: ls.png, picker.png, accounts.png, typeahead.png,
 switch.webp (the whole /account-switch, animated) and switched.png."""
 import fcntl
 import json
@@ -50,13 +50,14 @@ FONT_DIRS = ["/usr/share/fonts/jetbrains-mono-fonts", "/usr/share/fonts/truetype
              str(REAL_HOME / ".local/share/fonts")]
 EMOJI_FONT = "/usr/share/fonts/google-noto-emoji-fonts/NotoEmoji-Regular.ttf"
 # the emoji are drawn in one colour each, from the black-and-white Noto Emoji
-EMOJI_COLOUR = {"🟢": "#84cc6a", "🟡": "#e3b341", "🔴": "#f47067", "⚪": "#c9d1d9", "✅": "#84cc6a",
-                "❌": "#f47067", "⚠": "#e3b341", "▶": "#7cb7ff", "⏸": "#8693a1"}
+EMOJI_COLOUR = {"⚠": "#e3b341", "▶": "#7cb7ff", "⏸": "#8693a1"}
 # block elements as the quarters of a cell they fill
 _Q = ("tl", "tr", "bl", "br")
 BLOCKS = {"█": _Q, "▀": ("tl", "tr"), "▄": ("bl", "br"), "▌": ("tl", "bl"), "▐": ("tr", "br"),
           "▘": ("tl",), "▝": ("tr",), "▖": ("bl",), "▗": ("br",), "▚": ("tl", "br"), "▞": ("tr", "bl"),
           "▛": ("tl", "tr", "bl"), "▜": ("tl", "tr", "br"), "▙": ("tl", "bl", "br"), "▟": ("tr", "bl", "br")}
+# the lines cca's bars and Claude Code's frames are made of: name: (how thick, in cells)
+LINES = {"━": 0.13, "─": 0.05}
 # lines that only the made-up accounts cause (a real one has neither)
 NOISE = ("Remote managed settings failed", "organization's settings didn't load", "manual mode on",
          "could not be restored")
@@ -129,10 +130,11 @@ class Painter:
         win = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(win)
         r = round(12 * s)
-        d.rounded_rectangle([0, 0, w - 1, h - 1], r, fill=BG, outline="#2a323c", width=max(1, round(s)))
+        d.rounded_rectangle([0, 0, w - 1, h - 1], r, fill=BG)
         d.rounded_rectangle([0, 0, w - 1, bar + r], r, fill="#161c23")
         d.rectangle([0, bar, w - 1, bar + r], fill=BG)
         d.line([0, bar, w, bar], fill="#232b34", width=max(1, round(s)))
+        d.rounded_rectangle([0, 0, w - 1, h - 1], r, outline="#2a323c", width=max(1, round(s)))
         for i, c in enumerate(("#f47067", "#e3b341", "#84cc6a")):
             cx, cy, rr = round((20 + i * 20) * s), bar // 2, round(6 * s)
             d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=c)
@@ -168,6 +170,11 @@ class Painter:
                 for q in BLOCKS[ch[0]]:
                     i, j = (0 if "l" in q else 1), (0 if "t" in q else 1)
                     d.rectangle([xs[i], ys[j], xs[i + 1] - 1, ys[j + 1] - 1], fill=fgc)
+                continue
+            if ch[0] in LINES:   # whole cells wide, so a bar has no gaps
+                th = max(1, round(self.ch * LINES[ch[0]] * 0.62))
+                mid = round(y0 + (y + 0.5) * self.ch)
+                d.rectangle([X(x), mid - th // 2, X(x + 1) - 1, mid - th // 2 + th - 1], fill=fgc)
                 continue
             font = self.bold if bold else self.italic if italic else self.font
             if ord(ch[0]) not in self.has:
@@ -241,7 +248,9 @@ class Term:
             if not data:
                 return False
             # keyboard-protocol queries (CSI ? u and friends) that pyte would print as text
-            self.stream.feed(re.sub(rb"\x1b\[[?>=<][0-9;]*u", b"", data))
+            # (and pyte knows no dimmed text: that gets its colour here)
+            data_seen = re.sub(rb"\x1b\[[?>=<][0-9;]*u", b"", data)
+            self.stream.feed(re.sub(rb"\x1b\[2m", b"\x1b[38;2;128;138;150m", data_seen))
             # answer "where is the cursor?" so full-screen programs draw
             if b"\x1b[6n" in data:
                 os.write(self.fd, f"\x1b[{self.screen.cursor.y + 1};{self.screen.cursor.x + 1}R".encode())
@@ -336,8 +345,8 @@ def cca(*args):
 
 
 ACCOUNTS = {   # name: email, organisation, days left of the sign-in (None: on its token) and the token, 5h and week used, hours ago
-    "acme": ("ops@acme.example", "Acme Inc", 26, 361, 91, 5, 0.1),
-    "globex": ("dev@globex.example", "Globex", 9, 344, 0, 29, 3),
+    "acme": ("ops@acme.example", "Acme Inc", 26, 361, 91, 45, 0.1),
+    "globex": ("dev@globex.example", "Globex", 9, 344, 5, 17, 0.1),
     "initech": ("peter@initech.example", "Initech", None, 311, 36, 62, 0.1),
 }
 
@@ -405,18 +414,18 @@ try:
         return last + 1
 
     # 1. cca ls
-    t = shell(cols=142, rows=12)
+    t = shell(cols=104, rows=34)
     t.keys("cca ls\r", 0.01)
-    t.expect("LIMITS LEFT:")
+    t.expect("5 hours left")
     t.settle(0.8)
     s = t.snap()
     P.framed(P.terminal(s, "cca ls", (0, rows_used(s)))).convert("RGB").save(OUT / "ls.png", optimize=True)
     t.close()
 
     # 2. the picker
-    t = shell(cols=128, rows=18)
+    t = shell(cols=104, rows=24)
     t.keys("cca\r", 0.01)
-    t.expect("enter start")
+    t.expect("enter")
     t.settle(0.8)
     os.write(t.fd, b"\x1b[B")   # one write: a lone Escape would quit
     t.settle(0.8)
@@ -425,8 +434,8 @@ try:
     t.keys("q")
     t.close()
 
-    # 3. inside Claude: a conversation on acme, /accounts, then /account-switch to globex, which the
-    #    same session goes on as. It holds the sample conversation below; nothing is sent to a model.
+    # 3. inside Claude: a conversation on acme, and /account-switch to globex, which the same session
+    #    goes on as. It holds the sample conversation below; nothing is sent to a model.
     sid = str(uuid.uuid4())
     proj = default / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(work))
     proj.mkdir(parents=True, exist_ok=True)
@@ -454,7 +463,7 @@ try:
         parent = u
     (proj / f"{sid}.jsonl").write_text("\n".join(lines) + "\n")
 
-    t = shell(cols=150, rows=46)
+    t = shell(cols=104, rows=30)
     t.recording = True
     t.wait(0.6)
     t.keys("claude --resume " + sid[:0], 0.0)   # typed fast: the id isn't the point
@@ -463,21 +472,18 @@ try:
     t.expect("idempotency", 40)
     t.settle(1.5, 30)
     t.wait(1.5)
-    t.keys("/accounts", 0.09)
-    t.wait(0.5)
-    t.keys("\r", 0)
-    t.expect("Limits left:", 30)
-    t.settle(1.0, 15)
-    t.wait(2.5)
-    P.framed(P.terminal(t.snap(), "claude · /accounts")).convert("RGB").save(OUT / "accounts.png", optimize=True)
-    t.keys("/account-switch ", 0.09)
+    t.keys("/account-switch", 0.09)
     t.settle(1.0, 10)
-    t.wait(2.0)
-    t.keys("glo", 0.12)
     t.wait(1.2)
-    P.framed(P.terminal(t.snap(), "claude · /account-switch")).convert("RGB").save(OUT / "typeahead-glo.png", optimize=True)
-    t.keys("bex\r", 0.12)
-    t.expect("This session runs on globex now", 20)
+    P.framed(P.terminal(t.snap(), "claude · /account-switch")).convert("RGB").save(OUT / "typeahead.png", optimize=True)
+    t.keys("\r", 0)
+    t.expect("Go on with which account?", 30)
+    t.settle(1.0, 15)
+    t.wait(2.0)
+    s = t.snap()
+    P.framed(P.terminal(s, "claude · /account-switch", (0, rows_used(s)))).convert("RGB").save(OUT / "accounts.png", optimize=True)
+    t.keys("\r", 0)
+    t.expect("◆ globex    5 hours", 20)
     t.expect("◆ globex", 5)           # and the status line says so at once
     t.settle(1.5, 30)
     t.wait(3.0)

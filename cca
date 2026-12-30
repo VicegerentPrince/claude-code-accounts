@@ -17,6 +17,7 @@ import errno
 import getpass
 import hashlib
 import json
+import math
 import mmap
 import os
 import re
@@ -105,7 +106,7 @@ SESSION_VARS = (
     "CLAUDE_CODE_SCRATCHPAD_DIR",
 )
 CCA_VARS = ("CCA_ACCOUNT", "CCA_ACCOUNT_DIR", "CCA_USE", "CCA_SHELL", "CCA_ON_TOKEN", "CCA_CARRIED", "CCA_BUSY",
-            "CCA_LIMITED")
+            "CCA_LIMITED", "CCA_OWN_CHROME")
 # Claude Code's own switch for its question about another account (2.1.339), read once, when a session starts
 NO_QUESTION = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 # Set by cca so an account session writes its memory without asking (see
@@ -114,7 +115,7 @@ MEMORY_VARS = ("CLAUDE_CODE_REMOTE_MEMORY_DIR",)
 
 COMMANDS = {"run", "add", "login", "token", "ls", "list", "status", "map", "unmap", "which",
             "use", "pick", "global", "rename", "switch", "usage", "browser", "doctor", "rm", "remove", "reset-settings",
-            "setup-shell", "shell-init", "slash", "carry-on", "keep", "effort", "question", "help", "version"}
+            "setup-shell", "shell-init", "slash", "carry-on", "keep", "effort", "question", "chrome", "help", "version"}
 HIDDEN = ("slash", "carry-on", "shell-init", "keep")   # cca's own, never suggested
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 ACCOUNT_REF_RE = re.compile(r"^@([a-z0-9][a-z0-9._-]{0,31})?$")   # `claude @acme`, `claude @`
@@ -150,6 +151,11 @@ TAKEOVER = LOGIN_EARLY + 6 * 3600
 TOKEN_FRESH = 7 * DAY         # a sign-in makes a new 1-year token as well, unless the one there is this new
 # What needs a sign-in and is off on a 1-year token (code.claude.com: chrome, mcp, artifacts, remote-control)
 TOKEN_LACKS = "Claude in Chrome, claude.ai connectors, artifacts and Remote Control"
+
+
+def token_lacks():
+    """The same for the person: with `cca chrome`, Claude works in their Chrome on a token too."""
+    return TOKEN_LACKS.replace("Claude in Chrome, ", "") if chrome_setup() else TOKEN_LACKS
 
 
 # ----------------------------------------------------------------- output
@@ -1591,6 +1597,7 @@ def why_it_failed(acct, sid, uid):
 
 
 LIMIT_PROMPT = "The usage limit that stopped you is out of the way now. Carry on where you left off."
+BACK_PROMPT = "The connection dropped and is back now. Carry on where you left off."
 RESCUE_PROMPT = ("This session's Claude sign-in ended in the middle of that, and cca has put it right. "
                  "Carry on where you left off.")
 
@@ -1866,12 +1873,15 @@ def on_token_note(acct, what):
     ti = token_info(acct) or {}
     ends = f" (until {short_date(ti['expires'])})" if ti.get("expires") else ""
     return (f"'{acct.name}''s sign-in {what}, so it runs on its 1-year token now{ends}. Nothing to do. "
-            f"{TOKEN_LACKS} are off until someone signs in again: /account-login {acct.name}")
+            f"{token_lacks()} are off until someone signs in again: /account-login {acct.name}")
 
 
 def browser_for_claude():
     """How a session on a 1-year token gets to the user's own Chrome: in the profile that has the extension,
     when there's one. Profiles go by their folder's name, since the name Chrome shows may be another client's."""
+    if os.environ.get("CCA_OWN_CHROME"):   # this session was started with cca's own way there
+        return ("For work in the user's own Chrome, on sites they're signed in to, use the tools whose names start with "
+                "`mcp__plugin_cca_chrome__` instead (load them with ToolSearch): they work on a token too. ")
     if not shutil.which(BROWSER_CLI):
         return ""
     have, flag, which = browser_profiles(), "", ""
@@ -2026,6 +2036,7 @@ def cmd_keep(args):
         return 0
     if opt.get("--session"):
         start_keeper()
+        end_left_browsers()
         if own_settings().get("slash_commands") and mod_loads()[0] is not False:
             remove_slash_commands()   # the mod is what's asking, so it answers the / commands
         sess = Session()
@@ -2046,6 +2057,7 @@ def cmd_keep(args):
         print(json.dumps(out))
         return 0
     _carry_on_alone()
+    end_left_browsers()
     for n in pos:
         acct = Account(canon(n))
         try:
@@ -2146,23 +2158,61 @@ BROWSER_CLI = "playwright-cli"
 BROWSER_EXTENSION = "mmlmfjhmonkocbjadbfplnigmagldckm"   # Microsoft's "Playwright Extension"
 
 
-def browser_profiles():
-    """The Chrome profiles that extension is in, by folder name ("Default", "Profile 1"). Chrome's own folder is
-    looked up the way playwright-cli does."""
+def chrome_folder():
+    """Chrome's own folder, where its profiles are, looked up the way playwright-cli does."""
     env = os.environ.get
     if IS_WIN:
-        base = Path(env("LOCALAPPDATA") or HOME / "AppData" / "Local") / "Google" / "Chrome" / "User Data"
-    elif IS_MAC:
-        base = HOME / "Library" / "Application Support" / "Google" / "Chrome"
-    else:
-        base = Path(env("CHROME_USER_DATA_DIR") or
-                    Path(env("CHROME_CONFIG_HOME") or env("XDG_CONFIG_HOME") or HOME / ".config") / "google-chrome")
+        return Path(env("LOCALAPPDATA") or HOME / "AppData" / "Local") / "Google" / "Chrome" / "User Data"
+    if IS_MAC:
+        return HOME / "Library" / "Application Support" / "Google" / "Chrome"
+    return Path(env("CHROME_USER_DATA_DIR") or
+                Path(env("CHROME_CONFIG_HOME") or env("XDG_CONFIG_HOME") or HOME / ".config") / "google-chrome")
+
+
+def browser_profiles():
+    """The Chrome profiles that extension is in, by folder name ("Default", "Profile 1")."""
+    base = chrome_folder()
     try:
         found = [d.name for d in base.iterdir() if re.fullmatch(r"Default|Profile [0-9]+", d.name)
                  and (d / "Extensions" / BROWSER_EXTENSION).is_dir()]
     except OSError:
         return []
     return sorted(found, key=lambda n: (n != "Default", len(n), n))
+
+
+def chrome_setup():
+    """What `cca chrome` saved: {"server", "node", "profiles": {name: {"folder", "address", "data", "chrome", "key"}}};
+    {} when it's off."""
+    c = try_json(CCA_HOME / "chrome.json", {})
+    return c if isinstance(c, dict) and isinstance(c.get("profiles"), dict) and c["profiles"] and c.get("server") else {}
+
+
+def browser_server():
+    """The file that starts Microsoft's browser server, in the package playwright-cli comes with. None without it."""
+    cli = shutil.which(BROWSER_CLI)
+    for d in Path(os.path.realpath(cli)).parents if cli else ():
+        for f in (d / "node_modules" / "playwright" / "cli.js",
+                  d / "node_modules" / "@playwright" / "cli" / "node_modules" / "playwright" / "cli.js"):
+            if f.is_file():
+                return str(f)
+    return None
+
+
+def end_left_browsers():
+    """playwright-cli keeps a helper running, and the test browser it opened, for half an hour after their session has
+    ended. Nobody can come back to it, so it goes now. (Only Linux says whose it was.)"""
+    if not HAS_PROC:
+        return
+    for p in Path("/proc").iterdir():
+        try:
+            if not p.name.isdigit() or b"cliDaemon" not in (p / "cmdline").read_bytes():
+                continue
+            m = re.search(rb"(?:^|\0)PLAYWRIGHT_CLI_SESSION=claude-(\d+)(?:\0|$)", (p / "environ").read_bytes())
+            if (m and not os.path.exists(f"/proc/{int(m[1])}")
+                    and os.readlink(p / "ns" / "pid") == os.readlink("/proc/self/ns/pid")):
+                os.kill(int(p.name), signal.SIGTERM)
+        except OSError:
+            continue
 
 
 def with_session_extras(env):
@@ -2180,6 +2230,8 @@ def with_session_extras(env):
         dirs = [d for d in (env.get("CLAUDE_CODE_PLUGIN_DIRS") or "").split(os.pathsep) if d]
         if mod not in dirs:
             env["CLAUDE_CODE_PLUGIN_DIRS"] = os.pathsep.join(dirs + [mod])
+        if (CCA_HOME / "mod" / ".mcp.json").is_file():
+            env["CCA_OWN_CHROME"] = "1"   # Claude Code reads that file when a session starts, never later
     if shutil.which(BROWSER_CLI):
         # Each session joins the browser under a name of its own (two in one folder would share their tabs), and
         # lets go of it after half an hour without a command: the tool itself never does.
@@ -2661,20 +2713,31 @@ cca() {
 # ~/.claude/commands stand in: they run `cca slash` through `!`, and Claude shows
 # what it printed. Only then, because Claude Code takes a command file before a
 # mod's command of the same name, and makes it wait until Claude is done.
-SLASH_COMMANDS = (
-    ("accounts", "📋 Your Claude accounts: limits left, sign-ins, which one this project uses (cca)", ""),
-    ("account-switch", "🔀 Carry this conversation on to another Claude account (cca)", "[account]"),
-    ("account-map", "📌 Always use an account in this project, or --off (cca map)", "[account | --off]"),
-    ("account-global", "🌐 The account for every project without a mapping of its own (cca global)",
-     "[account | --off]"),
-    ("account-use", "🖥️ This terminal's account for the sessions after this one (cca use)", "[account | --off]"),
-    ("account-login", "🔑 Renew an account's sign-in and 1-year token with one code, then carry on (cca login)",
-     "[account]"),
-    ("account-rename", "✏️ Rename an account (cca rename)", "<account> <new name>"),
-    ("account-add", "➕ Add a Claude account, then carry on with this conversation (cca add)", "<name> [email]"),
+SLASH_COMMANDS = (  # (each ends in what the mod knows it by: "(cca …)")
+    ("accounts", "Your Claude accounts: what's left, and which to use (cca)", ""),
+    ("account-switch", "Carry this conversation on with another Claude account (cca)", "[account]"),
+    ("account-map", "Always use an account in this project, or --off (cca map)", "[account | --off]"),
+    ("account-global", "The account for every folder without a mapping (cca global)", "[account | --off]"),
+    ("account-use", "This terminal's account, from the next session on (cca use)", "[account | --off]"),
+    ("account-login", "Renew an account's sign-in and 1-year token (cca login)", "[account]"),
+    ("account-rename", "Rename an account (cca rename)", "<account> <new name>"),
+    ("account-add", "Add a Claude account, then carry on here (cca add)", "<name> [email]"),
 )
 SLASH_MARK = "<!-- Written by cca, which keeps it up to date. Delete this line to keep your own version. -->"
 PICK_ALL = "--all-accounts"
+ASKS = {  # command: (the question's chip and words, what choosing one does, as cca's panel says it)
+    "account-switch": ("Switch", "Go on with which account?", "switch"),
+    "account-map": ("Map", "Which account should this project always use?", "use it in this project"),
+    "account-global": ("Global", "Which account for every folder without a mapping?", "use it in every other folder"),
+    "account-use": ("Terminal", "Which account should this terminal use once this session ends?",
+                    "use it in this terminal after this session"),
+    "account-login": ("Sign in", "Renew which account's sign-in?", "sign in"),
+}
+OFF_CHOICE = {
+    "account-map": "No mapping here (remove this project's)",
+    "account-global": "Off: back to your default account",
+    "account-use": "Off: follow folder mappings again",
+}
 
 MOD_TS = r"""// Written by cca (Claude accounts), which rewrites it when cca changes: edits here are lost.
 // The /accounts and /account-* commands, answered on this computer with no model
@@ -2683,8 +2746,8 @@ MOD_TS = r"""// Written by cca (Claude accounts), which rewrites it when cca cha
 // prints what cca says. They run while Claude works too, so a switch doesn't
 // wait for it. It also has cca keep the accounts signed in while a session is
 // open (see keep and rescue below).
-import type { Register } from 'claude-code'
-import type { Kept } from '../types'
+import type { Register, RenderElement } from 'claude-code'
+import type { Band, Kept, Lost } from '../types'
 
 const CCA = __CCA__
 const COMMANDS: { name: string; description: string; argumentHint?: string }[] = __COMMANDS__
@@ -2692,8 +2755,12 @@ const COMMANDS: { name: string; description: string; argumentHint?: string }[] =
 // where Claude Code still asks about the other account: it would stop the work to ask.)
 const WAITS = new Set(['account-login', 'account-add', 'account-rename'])
 const GO_ON = __GO_ON__
+const BACK = __BACK__
 
-type Ask = { question: string; header?: string; options: { label: string; value: string }[]; then: string[] }
+type Ask = {
+  question: string; header?: string; options: { label: string; value: string }[]; then: string[]
+  typed?: string; near?: string // what was typed instead of an account's name, and the one closest to it
+}
 
 function askOf(out: string): Ask | undefined {
   const line = out.trim()
@@ -2725,7 +2792,8 @@ async function offer($: any): Promise<boolean> {
   let all = true
   for (const c of COMMANDS) {
     const there = have.get(c.name)
-    if (there && !there.description.startsWith(c.description)) {
+    // (an earlier cca worded them differently: what they end in has stayed)
+    if (there && !there.description.includes(c.description.slice(c.description.lastIndexOf('(cca')))) {
       ours.delete(c.name)
       continue
     }
@@ -2749,9 +2817,15 @@ async function offerAgain($: any): Promise<void> {
   }
 }
 
-// Account names for the typeahead, with their limits; cca refreshes them.
+// The accounts, for the typeahead and the panel, with their limits; cca refreshes them.
 type Name = { name: string; description: string; needs?: boolean } // needs a sign-in before it can be used
+type Limit = { left: number; resets?: number | null }
+type Row = {
+  name: string; here: boolean; facts: string[]; left: number
+  needs?: string; warn?: string; note?: string; five_hour?: Limit; seven_day?: Limit
+}
 let names: Name[] = []
+let rows: Row[] = []
 let current = ''
 let fetched = 0
 let fetching: Promise<void> | undefined
@@ -2760,24 +2834,173 @@ const TAKES_NAME: Record<string, string[]> = {
   'account-use': ['--off'], 'account-login': [], 'account-rename': [],
 }
 
+// `live`: with the newest figures, which can take a few seconds.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function load($: any, live = false): Promise<void> {
+  try {
+    const look = [CCA, 'slash', 'complete', ...(live ? ['--live'] : [])]
+    const r = await $.process.run(look, { env: await $.process.hookEnv(), timeoutMs: 20000 })
+    const d = JSON.parse(r.stdout.trim()) as { current: string; names: Name[]; rows: Row[] }
+    names = d.names
+    rows = d.rows
+    current = d.current
+    fetched = Date.now()
+  } catch {
+    // the ones from before, then
+  }
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function refresh($: any): Promise<void> {
-  if (fetching) return fetching
-  fetching = (async () => {
-    try {
-      const r = await $.process.run([CCA, 'slash', 'complete'], { env: await $.process.hookEnv(), timeoutMs: 20000 })
-      const d = JSON.parse(r.stdout.trim()) as { current: string; names: Name[] }
-      names = d.names
-      current = d.current
-      fetched = Date.now()
-    } catch {
-      // no suggestions this time
-    } finally {
-      fetching = undefined
-    }
-  })()
-  return fetching
+  return (fetching ??= load($).finally(() => {
+    fetching = undefined
+  }))
 }
+
+// ---- the accounts, drawn as the terminal's screens draw them (row_segments and its neighbours in cca)
+
+const LIMITS = [['five_hour', '5 hours'], ['seven_day', 'week']] as const
+const drawn = (tree: unknown) => tree as RenderElement
+const says = (r: Row) => r.warn ?? (r.here ? 'this conversation' : (r.note ?? ''))
+
+// '42m', '1h 24m', '2d 5h'
+function span(at: number): string {
+  const m = Math.ceil((at * 1000 - Date.now()) / 60000)
+  if (m <= 0) return ''
+  const hours = Math.floor(m / 60)
+  if (hours < 10) return [hours ? `${hours}h` : '', m % 60 ? `${m % 60}m` : ''].filter(Boolean).join(' ')
+  const days = Math.floor(hours / 24)
+  return days ? `${days}d${hours % 24 ? ` ${hours % 24}h` : ''}` : `${hours}h`
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function gauge(Text: any, left: number, size: number): unknown[] {
+  const lit = Math.min(size, Math.max(left > 0 ? 1 : 0, Math.round((left / 100) * size)))
+  const color = left >= 50 ? 'success' : left >= 20 ? 'warning' : 'error'
+  return [h(Text, { color }, '━'.repeat(lit)), h(Text, { color: 'subtle' }, '─'.repeat(size - lit))]
+}
+
+type Columns = { name: number; bar: number; reset: boolean; note: boolean }
+
+// `width` without what stands before a name. What there's no room for goes: the notes, the times, then the bars.
+function columnsFor(list: Row[], width: number): Columns {
+  const name = Math.max(...list.map(r => r.name.length))
+  const notes = Math.max(...list.map(r => says(r).length))
+  for (const [reset, note] of [[true, notes], [true, 0], [false, 0]] as const) {
+    const bar = Math.floor((width - name - 2 - (reset ? 32 : 16) - note) / 2)
+    if (bar >= 5) return { name, bar: Math.min(bar, 16), reset, note: note > 0 }
+  }
+  return { name, bar: 0, reset: false, note: false }
+}
+
+function heading(c: Columns): string {
+  const long = c.bar > 7
+  return LIMITS.map(([key, name]) => {
+    const word = long ? `${name} left`.padEnd(c.bar + 5) : (key === 'five_hour' ? '5h' : name).padStart(c.bar + 5)
+    return word + (c.reset ? '  resets' : '')
+  }).join('   ')
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function cells(Text: any, r: Row, c: Columns, chosen: boolean): unknown[] {
+  const out: unknown[] = [h(Text, { bold: chosen || r.here, color: 'text' }, `${r.name.padEnd(c.name)}  `)]
+  const seen = LIMITS.flatMap(([key]) => r[key]?.left ?? [])
+  if (r.needs || !seen.length) {
+    return [...out, h(Text, { color: r.needs ? 'error' : 'inactive' }, r.needs ?? 'limits not seen yet')]
+  }
+  for (const [key] of LIMITS) {
+    const w = r[key]
+    if (w) {
+      const tight = w.left === Math.min(...seen)
+      out.push(...gauge(Text, w.left, c.bar))
+      out.push(h(Text, tight ? { bold: true, color: 'text' } : { color: 'inactive' }, `${w.left}%`.padStart(5)))
+    } else {
+      out.push(h(Text, { color: 'inactive' }, (c.bar ? 'no limit' : '—').padStart(c.bar + 5)))
+    }
+    const back = w?.resets ? span(w.resets) : ''
+    if (c.reset) out.push(h(Text, { color: w && w.left < 20 ? 'text' : 'inactive' }, `  ${back.padEnd(6)}`))
+    out.push('   ')
+  }
+  if (c.note) out.push(h(Text, { color: r.warn ? 'warning' : r.here ? 'permission' : 'inactive' }, says(r)))
+  return out
+}
+
+// As many facts to a line as fit
+function factLines(facts: string[], width: number): string[] {
+  const lines: string[] = []
+  for (const fact of facts) {
+    const f = fact.length > width ? `${fact.slice(0, width - 1)}…` : fact
+    const last = lines[lines.length - 1]
+    if (last !== undefined && last.length + 3 + f.length <= width) lines[lines.length - 1] = `${last} · ${f}`
+    else lines.push(f)
+  }
+  return lines
+}
+
+// ---- the panel: every account over the prompt, or in the whole window where it wouldn't fit there
+
+const PANEL = 'accounts'
+const OFF = '--off'
+const ASKS: Record<string, { title: string; does: string; off?: string }> = __ASKS__
+type Panel = { command: string; list: Row[]; first: string; typed: string; held: boolean; room: number }
+let panel: Panel | undefined
+let at = '' // the account under the cursor
+let view: { columns: number; rows: number; isFullscreen?: boolean } | undefined
+
+// What was chosen, '' for nothing, undefined where no panel can be shown.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function choose($: any, command: string, typed = '', near = ''): Promise<string | undefined> {
+  if (!interactive) return undefined
+  if (!rows.length) await refresh($)
+  if (!rows.length) return undefined
+  const other = (r: Row) => !r.here && !r.needs
+  const first =
+    (typed ? rows.find(r => r.name === near) : undefined) ??
+    (command === 'account-switch' ? rows.find(other) : command === 'account-login' ? rows.find(r => r.needs ?? r.warn) : undefined) ??
+    rows[0]
+  const now: Panel = { command, list: rows, first: first.name, typed, held: false, room: 0 }
+  panel = now
+  at = now.first
+  // (the order stays, so that nothing moves under the cursor)
+  void load($, true).then(() => {
+    now.list = now.list.map(r => rows.find(x => x.name === r.name) ?? r)
+    $.ui.invalidate('ui.render')
+  })
+  const least = rows.length + 4 + (typed ? 1 : 0) + (ASKS[command].off ? 1 : 0)
+  const roomy = least + 5
+  const pane = { id: PANEL, title: ASKS[command].title, focus: true, closeOnEscape: true, wait: true }
+  const whole = { ...pane, placement: 'full' }
+  let open = true
+  try {
+    // Beside the conversation from 110 columns; over the prompt it's sure of a third of the window,
+    // and of more only where nothing else is in the way
+    const small = view !== undefined && view.columns < 110 && Math.floor(view.rows / 3) - 2 < roomy
+    const closed = $.ui.open(small ? whole : { ...pane, rows: roomy }).finally(() => {
+      open = false
+    })
+    for (let i = 0; i < 60 && open && !now.room; i++) await $.clock.sleep(25)
+    if (open && !small && now.room < least) void $.ui.open(whole).catch(() => undefined)
+    for (let i = 0; i < 40 && open && !now.held; i++) await $.clock.sleep(50)
+    if (open && !now.held) {
+      // Something else has the keys: the question does without them
+      await $.ui.close({ id: PANEL })
+      return undefined
+    }
+    const o = await closed
+    return o.isPlaced ? String(o.value ?? '') : undefined
+  } catch {
+    return undefined
+  } finally {
+    panel = undefined
+    $.ui.invalidate('ui.render')
+  }
+}
+
+// ---- the row over the prompt: an account at its limit, or nearly, and where to go on
+
+let band: Band | undefined
+let warned = '' // the limit a warning has been given for: once is enough
+const best = () => rows.find(r => !r.here && !r.needs && r.left >= 5)
 
 // Signed in, with nobody asked for a code: cca moves an account to its 1-year
 // token a little before its sign-in ends. While a session is open, a timer has
@@ -2921,6 +3144,11 @@ async function whyFailed($: any): Promise<Why> {
     if (why.error === 'rate_limit' && at === turns) {
       limited = at
       void remember($)
+      void refresh($).then(async () => {
+        band = { account: await hereNow($), turn: at }
+        void remember($)
+        $.ui.invalidate('ui.render')
+      })
     }
     return why
   } catch {
@@ -2940,10 +3168,98 @@ async function mend($: any, why: Why): Promise<boolean> {
   return false
 }
 
+// The connection dropped: Claude Code stops at once in the middle of an answer, or gives up after about
+// three minutes of trying, and then waits for someone to type "continue". cca looks for the connection
+// and says it, once: not when something was sent meanwhile, nor over words in the prompt box. When it
+// drops again before Claude has got anywhere, the next time takes longer, and after the last of these
+// it's up to the person.
+const PAUSES = [1, 5, 15, 30, 60, 120, 300, 600, 900, 1800] // seconds
+let lost: Lost | undefined // `tries`: how often in a row. `sent`: when it was said. `next`: when it will be, after a long pause
+let waits = 0
+let answered = 0
+const dropped = (why: Why) => why.error === 'server_error' && !why.status // (an answer, even a refusal, has a status)
+const isLost = (now?: Lost) => now !== undefined && now === lost && now.turn === turns && !running
+
+// Any answer at all from where Claude Code sends its messages, over the same way (its proxy, its certificates).
+// undefined: a mod may not look here, as an organisation can decide, and then cca doesn't look elsewhere either.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function online($: any): Promise<boolean | undefined> {
+  try {
+    const base = (await $.env.get('ANTHROPIC_BASE_URL')) || 'https://api.anthropic.com'
+    await $.http.fetch(base, { method: 'HEAD', redirect: 'manual', timeoutMs: 8000 })
+    return true
+  } catch (err) {
+    // (what failed on the way names the address; and an organisation's rules can't be read without a connection)
+    return /\$\.http\.fetch\(|Couldn.t (load|verify)/.test(String(err)) ? false : undefined
+  }
+}
+
+// Nobody is in the middle of something here
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function free($: any): Promise<boolean> {
+  try {
+    return !panel && !(cameFrom && (await asksFirst($))) && !(await $.prompt.read()).text.trim()
+  } catch {
+    return false
+  }
+}
+
+// (a later call takes over from the one before it)
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function carryOn($: any, atOnce = false): Promise<void> {
+  const now = lost
+  const mine = ++waits
+  const still = () => mine === waits && isLost(now) && !now?.sent
+  try {
+    if (!now || (!atOnce && now.tries >= PAUSES.length)) return
+    if (!atOnce) {
+      const until = now.next ?? (await $.clock.now()) + PAUSES[now.tries] * 1000
+      if (PAUSES[now.tries] >= 60) now.next = until
+      void remember($)
+      $.ui.invalidate('ui.render')
+      for (let left = 1; still() && left > 0; ) {
+        left = until - (await $.clock.now())
+        if (left > 0) await $.clock.sleep(Math.min(left, 30000))
+      }
+    }
+    if (!still()) return
+    now.next = undefined
+    $.ui.invalidate('ui.render')
+    for (let pause = 3000, unsure = atOnce; still(); pause = Math.min(pause * 1.4, 10000)) {
+      const up = await online($)
+      if ((up || (up === undefined && unsure)) && (await free($)) && still()) {
+        now.sent = await $.clock.now()
+        await remember($)
+        await $.prompt.submit({ text: BACK })
+        return
+      }
+      if (up === undefined && !unsure) pause = 30000
+      unsure = up === undefined
+      await $.clock.sleep(pause)
+    }
+  } catch {
+    // someone types it, then
+  }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function drop($: any, at: number): Promise<boolean> {
+  const time = await $.clock.now()
+  if (at === turns && !running) {
+    const got = lost !== undefined && answered > lost.sent && time - lost.sent > 60000 // somewhere, since the last time
+    lost = { turn: at, tries: lost?.sent && !got ? lost.tries + 1 : 0, sent: 0 }
+    void remember($)
+    void carryOn($)
+    $.ui.invalidate('ui.render')
+  }
+  return false
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function seeTo($: any): void {
+  const at = turns
   reason = whyFailed($)
-  mended = reason.then(why => mend($, why))
+  mended = reason.then(why => (dropped(why) ? drop($, at) : mend($, why)))
   void mended.then(() => {
     failed = -1
     void remember($)
@@ -2987,6 +3303,9 @@ function restore($: any): Promise<boolean> {
     failed = kept?.failed ?? failed
     goOn = kept?.goOn ?? goOn
     rescued = kept?.rescued ?? rescued
+    band = kept?.band
+    warned = kept?.warned ?? warned
+    lost = kept?.lost
     try {
       const status = (await $.session.info()).state?.status
       if (!kept) running = status === 'busy' // (the copy before this one kept nothing)
@@ -3002,7 +3321,7 @@ function restore($: any): Promise<boolean> {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function remember($: any): Promise<void> {
   try {
-    const kept: Kept = { turns, running, limited, failed, goOn, rescued }
+    const kept: Kept = { turns, running, limited, failed, goOn, rescued, band, warned, lost }
     await $.state.set({ plugin: 'cca', key: 'kept' }, kept)
   } catch {
     // recall() finds nothing, then
@@ -3052,7 +3371,9 @@ async function rescue($: any): Promise<boolean> {
 }
 
 const SOON = 'Your accounts are shown as soon as this step is done.'
-const plain = (text: string) => (text.split('\n')[0] ?? '').replace(/[*`✅]/g, '').trim()
+// What a switch says, which is drawn like a line of the panel (switch_in_place in cca)
+const MOVED = /✓ On \*\*([\w.-]+)\*\* now: (.+?)(?: left)?\.\s*([\s\S]*)$/
+const plain = (text: string) => (text.split('\n')[0] ?? '').replace(/[*`✓]/g, '').trim()
 
 // Whichever copy of this mod is there after the switch sends the message, and only one does.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -3065,6 +3386,76 @@ async function goOnThere($: any): Promise<void> {
     // the copy after this one does it, or someone types it
   }
 }
+
+// One of cca's commands, and what to say about it. `panels`: whether one can be shown for what it asks.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function act($: any, name: string, args: string, panels = true): Promise<string> {
+  const switches = name === 'account-switch'
+  const was = switches ? await seatedOn($) : ''
+  const cwd = await $.session.root()
+  let onward = false
+  const cca = async (argv: string[]) => {
+    onward = switches && (await stopped($))
+    const busy = !onward && (await working($))
+    const now = { ...(busy ? { CCA_BUSY: '1' } : {}), ...(onward ? { CCA_LIMITED: '1' } : {}) }
+    const env = { ...(await $.process.hookEnv()), CCA_ASK: '1', ...now }
+    return $.process.run([CCA, ...argv], { env, cwd, timeoutMs: 60000 })
+  }
+  let r = await cca(['slash', name, '--raw', args])
+  for (let i = 0; i < 12; i++) {
+    const ask = askOf(r.stdout)
+    if (!ask) break
+    let value = panels && name in ASKS ? await choose($, name, ask.typed, ask.near) : undefined
+    if (value === undefined) {
+      try {
+        const answer: string = await $.ui.ask(ask.question, { options: ask.options.map(o => o.label), header: ask.header })
+        value = ask.options.find(o => o.label === answer)?.value ?? answer.trim()
+      } catch {
+        value = ''
+      }
+    }
+    if (!value) return 'Left as it was.'
+    r = await cca([...ask.then, value])
+  }
+  void refresh($)
+  try { $.ui.invalidate('ui.render') } catch { /* the status line catches up with the next reply */ }
+  const text = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join('\n')
+  const here = switches ? await seatedOn($) : ''
+  if (here && was && here !== was) {
+    cameFrom ||= was
+    movedIn = turns
+  }
+  if (onward && here && here !== was) {
+    goOn = Date.now()
+    await remember($) // Claude Code may start this mod over as soon as the command is done
+    void goOnThere($)
+  }
+  // While Claude works, this text is shown only once its current step is done
+  if (running) {
+    const moved = here && here !== was ? `On '${here}' now. Claude goes on working.` : ''
+    $.ui.toast(moved || (name === 'accounts' ? SOON : plain(text)), { timeoutMs: 8000 })
+  }
+  return text || `cca stopped (exit ${r.exitCode}).`
+}
+
+// From the row over the prompt: to that account, or to the one chosen in the panel.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function leave($: any, to?: string): Promise<void> {
+  const name = to ?? (await choose($, 'account-switch'))
+  if (name === undefined) $.ui.log('Your accounts: /account-switch')
+  if (name) $.ui.log((await act($, 'account-switch', name)).replace(/[*`]/g, '').replace(/\s*\n\s*/g, ' ').trim())
+}
+
+// The account this session is on now
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const hereNow = async ($: any): Promise<string> => (await seatedOn($)) || account
+
+const resetOf = (at?: string | number | Date): number | undefined => {
+  const ms = at === undefined ? NaN : typeof at === 'number' ? (at < 1e12 ? at * 1000 : at) : new Date(at).getTime()
+  return Number.isFinite(ms) ? ms / 1000 : undefined
+}
+
+const LOOKS = /__(chrome_profile|browser_(snapshot|find|take_screenshot|console_messages|wait_for))$/
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -3082,11 +3473,19 @@ export const register: Register = on => {
         void offer($)
       })
     }
+    // A panel from before this file was replaced has nobody to answer it
+    try {
+      for (const p of await $.ui.panes()) if (p.id === PANEL) await $.ui.close({ id: PANEL })
+    } catch {}
     if (await asksFirst($)) WAITS.add('account-switch')
     if (!(await offer($))) void offerAgain($)
     void refresh($)
     if (again && interactive && failed === turns) seeTo($)
     if (again && Date.now() - goOn < 15000) void goOnThere($)
+    if (again && interactive && lost && isLost(lost)) {
+      lost.sent = 0 // (a message on its way then is heard in the second that comes first, or it's gone)
+      void carryOn($)
+    }
     return next(e)
   })
 
@@ -3096,6 +3495,7 @@ export const register: Register = on => {
     const res = await next(e)
     if (res.skip !== undefined) return res
     limited = -1
+    lost = undefined
     void remember($)
     if (interactive && e.id && !e.messages) void keep($, e.id)
     return res
@@ -3137,6 +3537,8 @@ export const register: Register = on => {
         failed = turns
         failedAt = Date.now()
         seeTo($)
+      } else {
+        lost = undefined
       }
       void remember($)
     }
@@ -3160,6 +3562,158 @@ export const register: Register = on => {
     const label = LABEL.exec(e.props.text ?? '')
     const name = label ? await seatedOn($) : ''
     return next(label && name && name !== label[2] ? { ...e, props: { ...e.props, text: `${label[1]}${name}\x1b[0m` } } : e)
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANEL }, ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const now = panel
+    if (!now || e.surface !== 'terminal') return drawn(h(Text, null, now ? 'The accounts are shown in the terminal.' : ' '))
+    const { bodyColumns, isFocused, isPromptCovered, placement, scroll } = e.props
+    now.room = scroll.bodyRows
+    if (isFocused) now.held = true
+    else if (now.held && !isPromptCovered) void $.ui.close({ id: PANEL }) // (words typed over it are for the prompt)
+    const { title, does, off } = ASKS[now.command]
+    const width = bodyColumns - 2
+    const c = columnsFor(now.list, width - 3)
+    const facts = new Map(now.list.map(r => [r.name, factLines(r.facts, width - 3)]))
+    const must = now.list.length + 2 + (now.typed ? 1 : 0) + (off ? 1 : 0)
+    const most = Math.min(3, Math.max(0, scroll.bodyRows - must), Math.max(...[...facts.values()].map(f => f.length)))
+    const spare = scroll.bodyRows - must - most
+    const gap = (n: number) => (spare >= n ? [h(Text, null, ' ')] : [])
+    // (the whole window has a line of its own for the question)
+    const asks = placement !== 'full' && !now.typed && spare >= 4 ? [h(Text, { bold: true }, `    ${title}`), h(Text, null, ' ')] : []
+    const grey = (text: string) => h(Text, { color: 'inactive' }, text)
+    const row = (key: string, mark: string, body: unknown[]) => {
+      const digit = /^\d$/.test(mark) ? { hotkey: mark } : {}
+      const lead = mark === '◆' ? [h(Text, { color: 'permission' }, '◆  ')] : 'hotkey' in digit ? [] : ['   ']
+      const chosen = at === key ? { backgroundColor: 'userMessageBackground' } : {}
+      return h(Button, {
+        key, plain: true, ...digit, ...(key === now.first ? { autoFocus: true } : {}),
+        onPress: () => $.ui.close({ id: PANEL, value: key }),
+      }, h(Box, { flexDirection: 'row', width: width - ('hotkey' in digit ? 3 : 0), ...chosen }, h(Text, null, ...lead, ...body)))
+    }
+    let n = 0
+    const lines = now.list.flatMap(r => {
+      const line = row(r.name, r.here ? '◆' : `${++n}`, cells(Text, r, c, at === r.name))
+      return r.here ? [line, ...gap(2)] : [line]
+    })
+    const under = now.list.find(r => r.name === at)
+    const stays = now.command === 'account-switch' && under?.here
+    const enter = stays ? 'stay here' : now.command === 'account-switch' && under?.needs ? 'sign in, then switch' : does
+    const mine = facts.get(at) ?? []
+    return drawn(h(Box, { flexDirection: 'column' },
+      ...(placement === 'full' ? gap(3) : asks),
+      ...(now.typed ? [h(Text, { color: 'warning' }, `    There's no account called '${now.typed}'.`)] : []),
+      grey(' '.repeat(6 + c.name) + heading(c)),
+      ...lines,
+      ...(off ? [row(OFF, '', [h(Text, at === OFF ? { bold: true } : { color: 'inactive' }, off)])] : []),
+      ...gap(1),
+      ...Array.from({ length: most }, (_, i) => grey(`    ${mine[i] ?? ''}`)),
+      ...gap(placement === 'full' ? 4 : 5),
+      h(Text, null, '    ', h(Text, { bold: true }, 'enter'), grey(` ${at === OFF ? 'do that' : enter}`),
+        ...(placement === 'full' ? [] : ['   ', h(Text, { bold: true }, 'esc'), grey(' close')]))))
+  })
+
+  on('ui.focus', { requestId: PANEL }, async ($, e, next) => {
+    const res = await next(e)
+    if (e.element) at = e.element
+    $.ui.invalidate('ui.render')
+    return res
+  })
+
+  on('ui.render', { component: 'CommandOutput' }, async ($, e, next) => {
+    const m = e.surface === 'terminal' && /^account/.test(e.props.command) ? MOVED.exec(e.props.text) : null
+    if (!m) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    const [, name, limits, more] = m
+    const grey = (text: string) => h(Text, { color: 'inactive' }, text)
+    const bars = [...limits.matchAll(/(5h|week) (\d+)%/g)].flatMap(([, what, left]) => [
+      grey(`    ${what === '5h' ? '5 hours' : what}  `), ...gauge(Text, Number(left), 12), h(Text, { bold: true }, `  ${left}%`)])
+    return drawn(h(Box, { flexDirection: 'column' },
+      h(Text, null, '  ', h(Text, { color: 'permission' }, '◆ '), h(Text, { bold: true }, name), ...(bars.length ? bars : [grey(`    ${limits}`)])),
+      ...more.split('\n').filter(x => x.trim()).map(x => grey(`    ${x.replace(/[*`]/g, '').trim()}`))))
+  })
+
+  // One row over the prompt, there only while it has something to say: the connection, or a limit
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.surface !== 'terminal') return next(e)
+    view = e.viewport ?? view
+    if (e.props.hasSurvey || panel) return next(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const grey = (text: string) => h(Text, { color: 'inactive' }, text)
+    const strong = (text: string) => h(Text, { bold: true }, text)
+    // What there is to say, and a key for each thing to do: on one line, or on two where that's too long
+    const row = (color: string, words: [string, string?][], ...keys: [[string, string?][], () => unknown, string?][]) => {
+      const show = (all: [string, string?][]) => all.map(([text, how]) => (how === 'grey' ? grey(text) : how ? strong(text) : text))
+      const size = [...words, ...keys.flatMap(([label]) => [...label, ['   '] as [string]])].reduce((n, [text]) => n + text.length, 2 + 5 * keys.length)
+      const wide = size <= (view?.columns ?? 80) - 6
+      const said = h(Text, null, h(Text, { color }, '◆ '), ...show(words))
+      const buttons = keys.flatMap(([label, onPress, digit], i) => [h(Text, null, wide || i ? '     ' : '  '),
+        h(Button, { key: `cca${i + 1}`, plain: true, hotkey: digit ?? `${i + 1}`, onPress }, ...show(label))])
+      return drawn(wide ? h(Box, { flexDirection: 'row' }, said, ...buttons)
+        : h(Box, { flexDirection: 'column' }, said, h(Box, { flexDirection: 'row' }, ...buttons)))
+    }
+    if (lost && isLost(lost)) {
+      const now = lost
+      const again = () => {
+        now.tries = 0
+        void carryOn($, true)
+      }
+      const leaveIt = () => {
+        lost = undefined
+        void remember($)
+        $.ui.invalidate('ui.render')
+      }
+      if (now.tries >= PAUSES.length) return row('warning', [['The connection keeps dropping.']], [[['carry on']], again])
+      if (now.next) {
+        const time = new Date(now.next).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+        return row('warning', [['The connection keeps dropping. '], ['Claude tries again', 'strong'], [` at ${time}.`]], [[['now']], again], [[['leave it stopped']], leaveIt])
+      }
+      return row('warning', [['The connection dropped. '], ['Claude carries on by itself', 'strong'], [" once it's back."]], [[['leave it stopped']], leaveIt])
+    }
+    const b = band
+    if (!b || b.turn !== turns || (!b.low && running) || b.account !== (await hereNow($))) return next(e)
+    const to = best()
+    const all = () => leave($)
+    if (!b.low) {
+      const words: [string, string?][] = [[b.account, 'strong'], [' is at its limit']]
+      return to
+        ? row('error', words, [[['go on with '], [to.name, 'strong'], [` ${to.left}% left`, 'grey']], () => leave($, to.name)], [[['all accounts']], all])
+        : row('error', words, [[['all accounts']], all])
+    }
+    if (!to || to.left <= b.low.left) return next(e)
+    const back = b.low.resets ? span(b.low.resets) : ''
+    // (0: work goes on here, and a 1 typed now may well be the answer to something Claude asked)
+    return row('warning', [[b.account, 'strong'], [` has ${b.low.left}% of its ${b.low.what} left`], [back ? `, resets in ${back}` : '', 'grey']],
+      [[['other accounts']], all, '0'])
+  })
+
+  // Looking at a page in the person's own Chrome needs no question: they let Claude in there with `cca chrome`. What acts
+  // on a page goes the session's usual way, and so does everything they or their organization have a rule for.
+  on('tool.check', { tool: /^mcp__plugin_cca_chrome__/ }, async ($, e, next) => {
+    const own = await next(e)
+    const given = (e.input ?? {}) as { action?: unknown; filename?: unknown }
+    const looks = (LOOKS.test(e.tool) && given.filename === undefined)
+      || (e.tool.endsWith('__browser_tabs') && (given.action === 'list' || given.action === 'select'))
+    return looks && own.decision === 'ask' && !own.rule && !own.hook && !own.plugin && e.ceiling === undefined ? { decision: 'allow' } : own
+  })
+
+  // The limits, as each answer brings them: a warning at 10% left, once for each limit
+  on('session.measure', async ($, e, next) => {
+    answered = await $.clock.now()
+    const res = await next(e)
+    const low = e.rateLimits.filter(l => l.percentUsed >= 90 && l.percentUsed < 100).sort((x, y) => y.percentUsed - x.percentUsed)[0]
+    const account = low && interactive ? await hereNow($) : ''
+    if (!low || !account) return res
+    const resets = resetOf(low.resetsAt)
+    const one = `${account} ${low.kind} ${resets ? Math.round(resets / 600) : ''}`
+    if (one === warned && band?.turn !== turns) return res
+    if (one !== warned) await refresh($)
+    warned = one
+    band = { account, turn: turns, low: { left: Math.max(1, Math.round(100 - low.percentUsed)), what: low.kind === 'five_hour' ? '5 hours' : 'week', resets } }
+    void remember($)
+    $.ui.invalidate('ui.render')
+    return res
   })
 
   on('prompt.autocomplete', async ($, e, next) => {
@@ -3189,50 +3743,12 @@ export const register: Register = on => {
     on('command.run', { command: c.name }, async ($, e, next) => {
       if (!ours.has(c.name)) return next(e)
       await restore($)
-      const switches = c.name === 'account-switch'
-      const was = switches ? await seatedOn($) : ''
-      const cwd = await $.session.root()
-      let onward = false
-      let busy = false
-      const cca = async (argv: string[]) => {
-        onward = switches && (await stopped($))
-        busy = !onward && (await working($))
-        const now = { ...(busy ? { CCA_BUSY: '1' } : {}), ...(onward ? { CCA_LIMITED: '1' } : {}) }
-        const env = { ...(await $.process.hookEnv()), CCA_ASK: '1', ...now }
-        return $.process.run([CCA, ...argv], { env, cwd, timeoutMs: 60000 })
-      }
-      let r = await cca(['slash', c.name, '--raw', e.args])
-      for (let i = 0; i < 12; i++) {
-        const ask = askOf(r.stdout)
-        if (!ask) break
-        let answer: string
-        try {
-          answer = await $.ui.ask(ask.question, { options: ask.options.map(o => o.label), header: ask.header })
-        } catch {
-          return { text: 'Left as it was.', isTextDisplayOnly: true }
-        }
-        const picked = ask.options.find(o => o.label === answer)
-        r = await cca([...ask.then, picked ? picked.value : answer.trim()])
-      }
-      void refresh($)
-      try { $.ui.invalidate('ui.render') } catch { /* the status line catches up with the next reply */ }
-      const text = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join('\n')
-      const here = switches ? await seatedOn($) : ''
-      if (here && was && here !== was) {
-        cameFrom ||= was
-        movedIn = turns
-      }
-      if (onward && here && here !== was) {
-        goOn = Date.now()
-        await remember($) // Claude Code may start this mod over as soon as the command is done
-        void goOnThere($)
-      }
-      // While Claude works, this text is shown only once its current step is done
-      if (running) {
-        const moved = here && here !== was ? `On '${here}' now. Claude goes on working.` : ''
-        $.ui.toast(moved || (c.name === 'accounts' ? SOON : plain(text)), { timeoutMs: 8000 })
-      }
-      return { text: text || `cca stopped (exit ${r.exitCode}).`, isTextDisplayOnly: true }
+      const command = c.name === 'accounts' ? 'account-switch' : c.name
+      const typedHere = e.origin.kind === 'composer' // (and not on a phone, where nobody sees this terminal)
+      if (!(command in ASKS) || e.args.trim() || !typedHere) return { text: await act($, c.name, e.args, typedHere), isTextDisplayOnly: true }
+      const to = await choose($, command)
+      if (to === '') return {}
+      return { text: await (to === undefined ? act($, c.name, e.args, false) : act($, command, to)), isTextDisplayOnly: true }
     })
   }
 }
@@ -3241,7 +3757,12 @@ export const register: Register = on => {
 
 # What the mod keeps in the session itself ($.state), as Claude Code wants it declared
 MOD_TYPES = """// Written by cca (Claude accounts), which rewrites it when cca changes: edits here are lost.
-export type Kept = { turns: number; running: boolean; limited: number; failed: number; goOn: number; rescued: number }
+export type Band = { account: string; turn: number; low?: { left: number; what: string; resets?: number } }
+export type Lost = { turn: number; tries: number; sent: number; next?: number }
+export type Kept = {
+  turns: number; running: boolean; limited: number; failed: number; goOn: number; rescued: number
+  band?: Band; warned?: string; lost?: Lost
+}
 
 declare module 'claude-code' {
   interface PluginState {
@@ -3251,17 +3772,1371 @@ declare module 'claude-code' {
 """
 
 
+CHROME_PY = r'''#!/usr/bin/env python3
+"""The person's own Chrome for Claude Code, on any account. cca writes this file, so a change in it gets lost.
+
+Microsoft's browser server does the work, through its extension in Chrome. This small one stands in front of it. It
+starts Microsoft's when the browser is first needed, and again when it or the connection breaks; puts Claude back in the
+tab it was working in, or says what changed; stops waiting for a step that never ends; and ends with the session."""
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import namedtuple
+from pathlib import Path
+from urllib.parse import quote
+
+HERE = Path(__file__).resolve().parent
+SHORT, LONG = 10000, 50000   # letters of a page's text (about 3,000 and 15,000 tokens): to that it comes by itself, or at all
+IDLE = float(os.environ.get("CCA_CHROME_IDLE") or 600)   # seconds without a step, then Chrome is let go until the next
+FIRST = float(os.environ.get("CCA_CHROME_FIRST") or 60)   # seconds for the first answer on a new connection
+# These change nothing in a page, so one that broke off is simply done again.
+LOOK = {"browser_snapshot", "browser_find", "browser_take_screenshot", "browser_console_messages",
+        "browser_network_requests", "browser_network_request", "browser_wait_for"}
+LEFT_OUT = {"browser_close"}   # it lets go of the browser, which this program does itself
+LIMIT = {"browser_navigate": 75, "browser_navigate_back": 75, "browser_evaluate": 120, "browser_run_code_unsafe": 180}
+LOST = re.compile(r"browser has been closed|Target closed|Browser closed|Connection closed|disconnected|Browser is closed"
+                  r"|No open tabs\. The page was closed")
+TAB = re.compile(r"^- \d+:( \(current\))? \[(.*)\]\((.*)\)( \[crashed\])?(?: \[isolatedContext: .*\])?\s*$")
+REF = re.compile(r"(c\d+)?((?:f\d+)?e\d+)")   # an element's, in a page's text; from the second connection on with its mark
+HANGS = "(not answering)"   # what chrome-page.js says as the title of a page that doesn't tell it
+BLANK = ("", "about:blank", "chrome://newtab/", "chrome://new-tab-page/")
+
+
+# Claude's tabs at one moment: their addresses, which one is current, the numbers Chrome gave them, and through which
+# connection that was seen. A tab keeps its number on the next one, and two can have the same address. (Another version of
+# Microsoft's server may not tell the numbers: then the addresses stand in for them.)
+Look = namedtuple("Look", "tabs at ids line")
+
+
+class Gone(Exception):
+    """Microsoft's server ended."""
+
+
+class Slow(Exception):
+    """No answer in time."""
+
+
+class Stopped(Exception):
+    """The person stopped this step."""
+
+
+class Microsofts:
+    """One run of Microsoft's server: a question in, its answer out."""
+    runs, starting, closed = [], threading.RLock(), False   # those that run; and once closed, no other starts
+
+    def __init__(self, argv, env, log):
+        with self.starting, open(log, "ab") as err:
+            if self.closed:
+                raise Gone()
+            self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=env)
+            self.runs.append(self)
+        self.lock, self.n, self.waiting, self.over = threading.Lock(), 0, {}, False
+        self.fresh = True       # not asked yet which tabs it found
+        threading.Thread(target=self._read, daemon=True).start()
+        self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {"roots": {}},
+                                "clientInfo": {"name": "Claude", "version": "1"}}, 30)
+        self._send({"method": "notifications/initialized"})
+
+    def _send(self, m):
+        try:
+            with self.lock:
+                self.p.stdin.write(json.dumps({"jsonrpc": "2.0", **m}).encode() + b"\n")
+                self.p.stdin.flush()
+        except (OSError, ValueError):
+            raise Gone() from None
+
+    def _read(self):
+        for line in self.p.stdout:
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if "method" not in m:
+                box = self.waiting.pop(m.get("id"), None)
+                if box:
+                    box.put(m)
+            elif "id" in m:   # it asks which folder a file's name starts from
+                here = {"roots": [{"uri": Path.cwd().as_uri(), "name": "project"}]}
+                try:
+                    self._send({"id": m["id"], "result": here if m["method"] == "roots/list" else {}})
+                except Gone:
+                    break
+        self.over = True
+        for box in list(self.waiting.values()):
+            box.put(None)
+
+    def ask(self, method, params, seconds, box=None):
+        """`box` lets another thread put "stop" in it."""
+        box = box or queue.Queue()
+        self.n += 1
+        n = self.n
+        self.waiting[n] = box
+        if self.over:
+            raise Gone()
+        self._send({"id": n, "method": method, "params": params})
+        try:
+            m = box.get(timeout=seconds)
+        except queue.Empty:
+            m = "slow"
+        self.waiting.pop(n, None)
+        if m is None:
+            raise Gone()
+        if isinstance(m, str):
+            self._send({"method": "notifications/cancelled", "params": {"requestId": n}})
+            raise Slow() if m == "slow" else Stopped()
+        if "error" in m:
+            return say(m["error"].get("message") or "It answered with an error.", bad=True)
+        return m.get("result") or {}
+
+    def end(self):
+        """Closing its input ends it, and takes a few hundredths of a second. The tabs stay."""
+        if self in self.runs:
+            self.runs.remove(self)
+        for stop in (self.p.stdin.close, self.p.terminate, self.p.kill):
+            try:
+                stop()
+                self.p.wait(.15)
+                return
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                continue
+
+
+def say(text, bad=False):
+    return {"content": [{"type": "text", "text": text}], **({"isError": True} if bad else {})}
+
+
+def words(result):
+    return "\n".join(c.get("text") or "" for c in result.get("content") or [] if c.get("type") == "text")
+
+
+def parts(text):
+    """{"Result": …, "Events": …}: the headed parts of an answer."""
+    found, name = {}, ""
+    for line in text.splitlines():
+        if line.startswith("### "):
+            name = line[4:].strip()
+            found.setdefault(name, [])
+        elif name:
+            found[name].append(line)
+    return found
+
+
+def tab_list(now):
+    return "\n".join(f"- {i}: {'(current) ' if i == now.at else ''}{url or 'about:blank'}" for i, url in enumerate(now.tabs))
+
+
+def empty(now):
+    """Whether there's one tab, with nothing in it."""
+    return len(now.tabs) == 1 and now.tabs[0] in BLANK
+
+
+class Chrome:
+    def __init__(self, conf):
+        self.conf_path = Path(conf)
+        self.state = self.conf_path.parent / "cache" / "chrome"
+        self.ms = self.out = self.me = None
+        self.seen = None        # the Look after the last step
+        self.went = None        # that Look, if Claude's tab went with the step after it, and Claude knows
+        self.window = False     # whether this connection opened a window of Claude's own
+        self.apart = False      # whether there can be one
+        self.last = []          # the addresses of its tabs when the conversation was last open, before this session,
+        self.at = None          # and the number of the one it was in
+        self.news = []          # what Microsoft's server said to a question of ours that Claude should hear
+        self.stuck = 0          # how often in a row Microsoft's server didn't answer at all
+        self.shut = []          # its attempts to get in that failed, one after the other: True where only its tabs were shut
+        self.hangs = False      # whether the page Claude is in doesn't answer
+        self.mark = None        # what the refs of this connection start with
+
+    def conf(self):
+        return json.loads(self.conf_path.read_text(encoding="utf-8"))
+
+    # -- this conversation: the name of its tab group, and its profile
+
+    def conversation(self):
+        """The same when the conversation is continued, so its tabs are found again: "Claude acme-site", and
+        "Claude acme-site 2" for another one in that folder."""
+        if self.me:
+            return self.me
+        sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or f"process {os.getpid()}"
+        self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        now = time.time()
+        for f in self.state.glob("Claude *.json"):
+            try:
+                it = json.loads(f.read_text(encoding="utf-8"))
+                if it.get("session") == sid:
+                    os.utime(f)
+                    self.me = {**it, "file": f}
+                    self.last, self.at = [t for t in it.get("tabs") or [] if isinstance(t, str)], it.get("at")
+                    return self.me
+                if now - f.stat().st_mtime > (30 if it.get("tabs") else 1) * 86400:
+                    f.unlink()
+                    continue
+            except (OSError, ValueError, AttributeError):
+                pass
+        folder = re.sub(r"[^\w .-]+", "", Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).name).strip(" .")[:24]
+        n = 1
+        while True:
+            title = " ".join(x for x in ("Claude", folder, str(n) if n > 1 else "") if x)
+            n += 1
+            f = self.state / f"{title}.json"
+            try:
+                fd = os.open(f, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                continue
+            with os.fdopen(fd, "w", encoding="utf-8") as w:
+                json.dump({"session": sid, "title": title}, w)
+            self.me = {"session": sid, "title": title, "file": f}
+            return self.me
+
+    def profile(self, conf):
+        """Its name, or None while the person hasn't said which."""
+        names = list(conf.get("profiles") or {})
+        chosen = self.conversation().get("profile")
+        return chosen if chosen in names else names[0] if len(names) == 1 else None
+
+    def choose(self, name):
+        names = list(self.conf().get("profiles") or {})
+        if name not in names:
+            return say(f"There's no profile called {name!r} here. It's one of: {', '.join(names)}.", bad=True)
+        me = self.conversation()
+        if me.get("profile") != name:
+            self.let_go()
+            self.seen = None
+            self.note(profile=name, tabs=[])
+        return say(f"This conversation works in {name} now. Go on.")
+
+    def note(self, **new):
+        """Keep that about this conversation, for when it's continued."""
+        me = self.conversation()
+        if any(me.get(k) != v for k, v in new.items()):
+            me.update(new)
+            try:
+                me["file"].write_text(json.dumps({k: v for k, v in me.items() if k != "file"}), encoding="utf-8")
+            except OSError:
+                pass   # its tabs are looked for all the same
+
+    # -- Microsoft's server
+
+    def start(self, conf, profile, title=None):
+        p = conf["profiles"][profile]
+        address = p["address"]
+        node = shutil.which("node") or conf.get("node") or "node"
+        with Microsofts.starting:
+            if Microsofts.closed:
+                raise Gone()
+            if not (self.out and os.path.isdir(self.out)):
+                for old in Path(tempfile.gettempdir()).glob("cca-chrome-[0-9]*-*"):   # of a session that was killed
+                    if not alive(old.name.split("-")[2]):
+                        shutil.rmtree(old, ignore_errors=True)
+                self.out = tempfile.mkdtemp(prefix=f"cca-chrome-{os.getpid()}-")   # what it saves: gone with the session
+        # Chrome, if it has to be started, gets none of the session's own settings, a sign-in among them
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().startswith(("CLAUDE", "ANTHROPIC", "CCA_", "MCP_", "PLAYWRIGHT", "PW_"))}
+        env.update(PLAYWRIGHT_MCP_EXTENSION_TOKEN=p["key"], PW_TEST_SCREENSHOT_NO_FONTS_READY="1", CCA_OUT=self.out)
+        # A window of its own for Claude's first tab. In the person's window, Chrome would show them each window a page
+        # opens, and Claude wouldn't get it: Chrome takes the tab in front for the one that opened it.
+        self.apart = os.name != "nt" and bool(p.get("chrome"))   # (chrome-start opens it: not on Windows)
+        self.window = self.apart and not title and not self.conversation().get("tabs")
+        if self.apart:
+            address += ("&" if "?" in address else "?") + "executablePath=" + quote(str(HERE / "chrome-start"), safe="")
+            env.update(CCA_REAL_CHROME=p["chrome"], CCA_TMPDIR=env.get("TMPDIR", ""), TMPDIR=self.out)
+            if self.window:
+                Path(self.out, "window").touch()
+        return Microsofts([node, conf["server"], "mcp", "--cdp-endpoint", address,
+                           "--session-name", title or self.conversation()["title"], "--resume-session", "--background",
+                           "--init-page", str(HERE / "chrome-page.js"), "--output-dir", self.out,
+                           "--file-paths", "absolute", "--codegen", "none", "--caps", "vision", "--no-webmcp",
+                           "--allow-unrestricted-file-access", "--timeout-action", "10000",
+                           "--cdp-timeout", "45000" if not running(p) else "30000" if self.shut[-1:] == [False] else "12000"],
+                          env, os.path.join(self.out, "server.log"))
+
+    def let_go(self):
+        ms, self.ms = self.ms, None
+        if ms:
+            ms.end()
+
+    def finish(self):
+        """The session is over, perhaps while one of Microsoft's servers was just starting."""
+        with Microsofts.starting:
+            Microsofts.closed = True
+        for ms in list(Microsofts.runs):
+            ms.end()
+        if self.out:
+            shutil.rmtree(self.out, ignore_errors=True)
+
+    def where(self, seconds=8, **step):
+        """A Look, or the answer that says why there is none."""
+        for last in (False, False, True):
+            now = self.read(self.ms.ask("tools/call", {"name": "browser_tabs", "arguments": step or {"action": "list"}},
+                                        seconds), last)
+            if now:
+                return now
+            step = {}
+
+    def read(self, r, last=False):
+        """That from an answer of browser_tabs, or None if a tab came or went just then."""
+        p = parts(words(r))
+        self.hangs = False
+        if r.get("isError") or "Error" in p:
+            return r
+        tabs, current = [], None
+        for line in p.get("Result", []):
+            m = TAB.match(line)
+            if m:
+                if m[1]:
+                    current, self.hangs = len(tabs), m[2] == HANGS or bool(m[4])
+                tabs.append(m[3])
+        self.news += [line for line in p.get("Events", []) if line.strip() and "New console entries: " not in line]
+        line, ids = self.heard()
+        if ids and len(ids) != len(tabs) and not last:
+            return None
+        return Look(tabs, current, ids if len(ids) == len(tabs) else tabs, line or (self.seen and self.seen.line))
+
+    def heard(self):
+        """(through which connection the last answer came, the numbers of its tabs), as chrome-page.js noted it."""
+        try:
+            it = json.loads(self.left("look") or "")
+            return it["line"], it["ids"]
+        except ValueError:
+            return None, []
+
+    def left(self, name):
+        """What one of the two helpers beside this file has left there since the last look, or None."""
+        f = Path(self.out, name)
+        try:
+            text = f.read_text(encoding="utf-8")
+            f.unlink()
+            return text
+        except OSError:
+            return None
+
+    def settle(self, name, args):
+        """Before a step: is Claude still in the tab it was in? A new connection starts in the first one, and the person
+        may have closed some. Returns what to answer instead of doing the step, or None."""
+        new, self.ms.fresh = self.ms.fresh, False
+        own, self.window = self.window, False
+        was = self.seen
+        if was and not was.tabs and not new:   # on to a new window: here the next tab would come up in the person's
+            if name not in ("browser_navigate", "browser_run_code_unsafe") and args.get("action") != "new":
+                return say("You have no tab open. browser_navigate opens a page in a new one.", bad=name != "browser_tabs")
+            self.let_go()
+            raise Gone()
+        now = self.where(FIRST if new else 15)
+        if isinstance(now, dict):
+            self.let_go()
+            if new:   # once more by itself, and with more time: Chrome may just be starting, or have been closing
+                self.shut.append("initializeServer: Timeout" in words(now) and bool(self.conversation().get("tabs")))
+                if self.shut[-2:] == [True, True]:
+                    return self.elsewhere()
+                if self.shut[-2:] == [False, False] or len(self.shut) > 2:
+                    return self.no_way_in(words(now))
+            raise Gone()
+        self.shut = []
+        if new or (was and was.line != now.line):   # (it also connects by itself)
+            new, self.mark = True, None
+        real = [t for t in now.tabs if t not in BLANK]
+        if not real and not own and (new or not now.tabs):   # its tabs are gone, or it had none: the same
+            if new or not (was and was.tabs):
+                self.note(tabs=[])
+            if self.apart:   # in a window of its own then
+                if new and now.tabs:
+                    self.close_empty()
+                self.let_go()
+                raise Gone()
+        action = args.get("action") if name == "browser_tabs" else None
+        if was is None:
+            if self.at in now.ids and now.ids[now.at] != self.at:
+                now = self.go(now.ids.index(self.at))
+            self.seen = now
+            lost = [t for t in self.last if t not in now.tabs][:9]
+            lost = ("Of this conversation's tabs from before, these are closed, or Chrome put them to sleep to save memory "
+                    "(browser_tabs, new, opens one again): " + ", ".join(lost)) if lost else ""
+            if real and name not in LOOK and name != "browser_tabs":
+                return say("Not done yet. This conversation has tabs in Chrome from before:\n"
+                           f"{tab_list(now)}\nChoose one with browser_tabs (select), or open another (new), "
+                           f"and do it then.\n{lost}".rstrip(), bad=True)
+            self.news += [lost] if lost else []
+            return None
+        blind = now.ids is now.tabs or was.ids is was.tabs   # one of the two only knows the addresses
+        ids, were = (now.tabs, was.tabs) if blind else (now.ids, was.ids)
+        mine = [i for i, x in enumerate(ids) if was.at is not None and x == were[was.at]]   # the tab it was in, now
+        if blind and not mine and was.at is not None and len(ids) == len(were) and now.tabs[now.at] not in BLANK and (
+                len(ids) == 1 if new else now.at == was.at):
+            mine = [now.at]   # (it went on to another page)
+        if was.at is not None and not mine and not new and was.tabs[was.at] not in BLANK:
+            self.let_go()   # closed by the person, or only cut off, by another extension's frame in it for one
+            raise Gone()
+        if mine and now.at not in mine:
+            now = self.go(mine[0])
+        self.seen = now
+        if action in ("select", "close") and isinstance(args.get("index"), int):
+            i = args["index"]
+            if were[i:i + 1] != ids[i:i + 1] and (not blind or new or len(were) != len(ids)):
+                return say(f"Not done: the tabs changed meanwhile. Now:\n{tab_list(now)}", bad=True)
+            return None
+        if action in ("new", "list") or was.at is None:
+            return None
+        if not mine:
+            self.news = []
+            if was is self.went and not real and name == "browser_navigate":
+                return None
+            return say(f"Not done: the tab you were in ({was.tabs[was.at] or 'about:blank'}) is out of your reach. The person "
+                       "closed it or took it out of your tab group; or Chrome put it to sleep to save memory; or it cut it off "
+                       f"because {OTHERS}.\n"
+                       + (f"Your tabs now:\n{tab_list(now)}\nChoose one with browser_tabs (select), or open the address "
+                          "again (new)." if real else "You have no other tab. browser_navigate opens the address again.")
+                       + " If the person may have closed it on purpose, ask first.", bad=True)
+        if new and len(mine) > 1:
+            return say(f"Not done: more than one tab has the address you were at. Choose with browser_tabs (select):\n"
+                       f"{tab_list(now)}", bad=True)
+        if name.startswith("browser_navigate"):
+            until = time.time() + 6   # (it may only be busy)
+            while self.hangs and time.time() < until:
+                time.sleep(1)
+                self.where(15)
+            if self.hangs:
+                return say("Not done: the page in this tab doesn't answer, so no other can open in it. Close the tab "
+                           "(browser_tabs, close) and open the address in another one (new).", bad=True)
+        return None
+
+    def close_empty(self):
+        """The one the server made because there was none."""
+        try:
+            self.ms.ask("tools/call", {"name": "browser_tabs", "arguments": {"action": "close"}}, 8)
+        except (Gone, Slow):
+            pass
+
+    def go(self, i):
+        """To that tab."""
+        now = self.where(20, action="select", index=i)
+        if isinstance(now, dict):   # nothing may be done in another one instead
+            self.let_go()
+            raise Gone()
+        return now
+
+    def elsewhere(self):
+        """One of its tabs hangs or has crashed, and then Chrome lets nobody into their group: on in another one."""
+        old, self.me, self.seen, self.last, self.at, self.shut = self.conversation(), None, None, [], None, []
+        try:   # (its name stays taken while those tabs may be there)
+            old["file"].write_text(json.dumps({"title": old["title"], "tabs": old["tabs"]}), encoding="utf-8")
+        except OSError:
+            pass
+        self.note(profile=old.get("profile"), tabs=[], made=old.get("made", 0))
+        return say("Not done: a page in one of your tabs hangs or has crashed, and Chrome lets nobody into their tab group while "
+                   "it does. So you go on in a new group, in a window of its own: open what you need there, then do this step. "
+                   f"The old tabs are still in the group \"{old['title']}\", for the person: " + ", ".join(old["tabs"][:9]), bad=True)
+
+    def no_way_in(self, why):
+        self.shut = []
+        why = " ".join(line for line in why.splitlines() if line.strip() and not line.startswith("### "))[:400]
+        return say("Chrome didn't let Claude in. Either the extension is off or gone (chrome://extensions), its key was "
+                   "changed, or Chrome couldn't start. The person can put it right with `cca chrome` in a terminal; "
+                   f"don't try more than once more before that. It said: {why}", bad=True)
+
+    def refs(self, args):
+        """(the same with Microsoft's own refs, those in it that aren't this connection's). Each connection numbers the
+        elements anew: an old "e3" can be "Delete" now where it was "Save". So from the second one in a conversation on,
+        its refs have a mark for Claude: c2e3."""
+        if self.mark is None:
+            made = self.conversation().get("made", 0) + 1
+            self.note(made=made)
+            self.mark = f"c{made}" if made > 1 else ""
+        old = []
+
+        def bare(m):
+            if (m[1] or "") != self.mark:
+                old.append(m[0])
+            return m[2]
+
+        def own(it, key=""):
+            if isinstance(it, dict):
+                return {k: own(v, k.lower()) for k, v in it.items()}
+            if isinstance(it, list):
+                return [own(v, key) for v in it]
+            if not isinstance(it, str) or not key.endswith(("target", "ref", "code", "function")):
+                return it
+            m = REF.fullmatch(it)
+            return bare(m) if m else re.sub(rf"(?<=aria-ref=){REF.pattern}\b", bare, it)
+
+        return own(args), old
+
+    def marked(self, text):
+        return re.sub(rf"(\[ref=|^Error: Ref |aria-ref=){REF.pattern}\b", rf"\g<1>{self.mark}\3", text, flags=re.M)
+
+    def call(self, name, args, box):
+        r = self.step(name, args, box)
+        if not self.mark:
+            return r
+        try:   # a page's text can be in a file it asked for
+            file = Path.cwd() / args["filename"]
+            text = file.read_text(encoding="utf-8")
+            if self.marked(text) != text:
+                file.write_text(self.marked(text), encoding="utf-8")
+        except (KeyError, TypeError, OSError, ValueError):   # (or a picture)
+            pass
+        return {**r, "content": [{**c, "text": self.marked(c["text"])} if c.get("type") == "text" else c
+                                 for c in r.get("content") or []]}
+
+    def step(self, name, args, box):
+        try:
+            conf = self.conf()
+        except (OSError, ValueError):
+            conf = {}
+        if not conf.get("profiles"):
+            return say("Chrome isn't set up for Claude any more. The person can do that with `cca chrome` in a terminal.",
+                       bad=True)
+        if name == "chrome_profile":
+            return self.choose(args.get("profile"))
+        profile = self.profile(conf)
+        if not profile:
+            return say(f"Which Chrome profile? It's one of: {', '.join(conf['profiles'])}. Ask the person, unless they "
+                       "said, then call chrome_profile and do this step again. It's asked once in a conversation.",
+                       bad=True)
+        for again in range(4):   # another connection may have to be made, and a window of its own opened
+            sent, seconds = False, limit(name, args)
+            try:
+                if not self.ms or self.ms.over:
+                    self.ms = None
+                    self.ms = self.start(conf, profile)
+                instead = self.settle(name, args)
+                if instead:
+                    return instead
+                if args.get("action") == "new" and args.get("url") and set(args) == {"action", "url"} and empty(self.seen):
+                    name, args = "browser_navigate", {"url": args["url"]}   # (into the empty one that's there)
+                    seconds = limit(name, args)
+                own, old = self.refs(args)
+                if old:
+                    return say(f"Not done: the connection to Chrome was made anew since you saw {', '.join(old)}, and each "
+                               "element has another ref now. Look at the page (browser_snapshot, browser_find), then do it "
+                               "with the new one.", bad=True)
+                sent = True
+                self.left("news")
+                self.left("look")
+                seconds = min(seconds, 20) if self.hangs else seconds
+                began = time.time()
+                r = self.ms.ask("tools/call", {"name": name, "arguments": own}, seconds, box)
+                text = words(r)
+                error = "\n".join(parts(text).get("Error", []))
+                if "browserBackend.callTool: Timeout" in error:   # (the step was done, only the page's text didn't come)
+                    seconds = time.time() - began
+                    raise Slow()
+                self.stuck = 0
+                if LOST.search(error):
+                    if name in LOOK and not again:
+                        self.let_go()
+                        continue
+                    if name in LOOK or "No open tabs" not in error:
+                        return self.with_news(say(BROKE, bad=True))
+                    # the page is gone after the step: closed by it, or cut off
+                    self.went = self.seen
+                    return self.with_news(say(text.split("### Error")[0] + "The tab was gone after this step: the step "
+                                              f"closed it, or Chrome cut it off, because {OTHERS}, for one. The next step "
+                                              "looks for it again; browser_navigate opens a new one if there is none."))
+                after = self.read(r) if name == "browser_tabs" and not error else None
+                if not after:
+                    if self.heard()[0] not in (None, self.seen.line) and self.seen.at:
+                        self.news.append("The connection to Chrome was made anew just before this step, so it was done in your "
+                                         "first tab instead of the one you were in. The next one is done there again.")
+                    try:
+                        after = self.where()
+                    except (Gone, Slow):   # (the step was done all the same)
+                        after = {}
+                    if isinstance(after, Look) and after.line != self.seen.line:
+                        after = {}         # (on a new connection it's about the first tab: the last look stands)
+                    elif isinstance(after, Look) and empty(after) and after.ids[0] not in self.seen.ids:
+                        self.close_empty()   # (its last tab went with this step, and this one is in the person's window)
+                        after = Look([], None, [], after.line)
+                if isinstance(after, Look):
+                    self.seen = after
+                    self.note(tabs=[t for t in after.tabs if t not in BLANK], at=after.ids[after.at] if after.tabs else None)
+                self.news += [self.left("news") or ""]
+                return self.with_news(self.readable(r, name))
+            except Gone:
+                self.ms = None
+                if again == 3 or (sent and (again or name not in LOOK)):
+                    return say(BROKE if sent else "Microsoft's browser server ends as soon as it starts. The person can see "
+                               "why with `cca chrome` in a terminal.", bad=True)
+            except Slow:
+                if sent:
+                    return self.waited(name, seconds)
+                self.let_go()
+                self.shut.append(False)
+                if self.shut[-2:] == [False, False]:
+                    return self.no_way_in("Microsoft's browser server gives no answer.")
+            except OSError as e:
+                self.ms = None
+                return say(f"Microsoft's browser server didn't start ({e}). The person can put that right with "
+                           "`cca chrome` in a terminal.", bad=True)
+        return say(BROKE, bad=True)
+
+    def waited(self, name, seconds):
+        """No answer in time. A question of the page's is the usual reason, or a page that hangs; a server that doesn't
+        answer at all is started anew next time."""
+        text = f"No answer after {seconds:.0f} s, so this step was given up. "
+        text += "" if name in LOOK else "It may still have happened. "
+        try:
+            now = self.where(6)
+            asks = [line for line in parts(words(now)).get("Modal state", []) if line.strip()] if isinstance(now, dict) else []
+            self.stuck += 1
+        except (Gone, Slow):
+            asks, self.stuck = [], 2
+        if asks:
+            return say(text + "The page is asking something:\n" + "\n".join(asks), bad=True)
+        if self.hangs and self.stuck < 2:
+            self.stuck = 0
+            return say(text + "The page doesn't answer at all: something in it keeps it busy, or it has crashed. Give it some "
+                       "time and look again. If it stays like that, close its tab (browser_tabs, close) and open its address "
+                       "again. Your other tabs work.", bad=True)
+        if self.stuck >= 2:
+            self.let_go()
+            self.stuck = 0
+            text += "The connection is made anew at the next step. "
+        return say(text + "Look at the page (browser_snapshot or browser_take_screenshot) before doing it again.", bad=True)
+
+    def readable(self, r, name):
+        """Microsoft's server puts a page's text into a file. Here it's in the answer, or how to get it: opening a file
+        outside the project would need a yes from the person."""
+        changes = "### Snapshot changes since " in words(r)
+
+        def page(m):
+            if changes:
+                return "- What changed is below. browser_snapshot shows all of it."
+            try:
+                t = Path(m[1]).read_text(encoding="utf-8").rstrip()
+            except OSError:
+                return m[0]
+            return f"```yaml\n{t}\n```" if len(t) <= SHORT else (
+                f"- It has {len(t):,} letters: browser_snapshot shows them, browser_find finds a place in them.")
+
+        def fit(text):
+            text = re.sub(rf"^- \[Snapshot\]\(({re.escape(self.out)}.+\.yml)\)$", page, text, flags=re.M)
+            text = re.sub(r"^- New console entries: .*\n?", "", text, flags=re.M)
+            text = re.sub(r"\n?^### Events\n*(?=### |\Z)", "", text, flags=re.M)
+            if name != "browser_snapshot" or len(text) <= LONG:
+                return text
+            head = text[:SHORT].rsplit("\n", 1)[0]
+            return (f"{head}\n```\n\nThat's the beginning, {len(head):,} of {len(text):,} letters. browser_find finds a place in the "
+                    "page; browser_snapshot shows a part of it with target, and only its outline with depth.")
+        return {**r, "content": [{**c, "text": fit(c["text"])} if c.get("type") == "text" else c for c in r.get("content") or []]}
+
+    def with_news(self, r):
+        news, self.news = [n for n in self.news if n and n not in words(r)], []
+        if news:
+            r = {**r, "content": [*r["content"], {"type": "text", "text": "### Events\n" + "\n".join(news)}]}
+        return r
+
+
+OTHERS = ("another extension shows a frame of its own in that page (the person can set that one to work \"On click\": "
+          "right-click its icon, \"This can read and change site data\")")
+BROKE = ("The connection to Chrome broke during this step, so it may or may not have happened. The next step connects "
+         "again by itself, with the same tabs. Look at the page before doing this one again.")
+
+
+def limit(name, args):
+    try:
+        extra = float(args.get("time") or 0) if name == "browser_wait_for" else 0
+    except (TypeError, ValueError):
+        extra = 0
+    return float(os.environ.get("CCA_CHROME_LIMIT") or LIMIT.get(name, 45)) + extra
+
+
+def alive(pid):
+    """Whether that program runs. On Windows, where asking would stop it: yes."""
+    try:
+        if os.name != "nt":
+            os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def running(profile):
+    """Whether that Chrome is open now: a start takes longer than a new tab."""
+    if os.name == "nt":
+        return True
+    try:
+        return alive(os.readlink(Path(profile.get("data") or "-") / "SingletonLock").rsplit("-", 1)[1])
+    except (OSError, IndexError):
+        return False
+
+
+def instructions(conf):
+    names = list(conf.get("profiles") or {})
+    which = ("" if len(names) < 2 else f"It has {len(names)} profiles: {', '.join(names)}. Unless the person said which, ask "
+             "them before the first step (once in a conversation), then call chrome_profile.\n")
+    return ("The person's own Chrome, on the sites they're signed in to. For work there use these tools, not "
+            "playwright-cli (that's for a test browser of your own) and not Claude in Chrome (it stops when the session "
+            "moves to an account without a normal sign-in).\n" + which +
+            "They connect by themselves, and again after a break. When an answer says a step wasn't done, do what it says; "
+            "never ask the person to connect anything.\n"
+            "Your tabs are " + ("behind the person's own" if os.name == "nt" else "in a window of their own") + ", in a tab "
+            "group named after this conversation. They stay when the session ends, and are found again when it's continued. "
+            "browser_navigate opens a page in the current tab; for a second page there's browser_tabs (new). To hand you a "
+            "tab of theirs, the person drags it into your group. When you're done, close the tabs you opened, except one "
+            "the person should see or finish.\n"
+            "Steps go one after the other, in one current tab: don't let several agents use the browser at once. Downloads go "
+            "to the person's own download folder.\n"
+            "Load what you need in one go: ToolSearch with \"select:" +
+            ",".join(PREFIX + n for n in ("browser_navigate", "browser_tabs", "browser_snapshot", "browser_click",
+                                          "browser_type", "browser_take_screenshot")) + "\".")
+
+
+PREFIX = "mcp__plugin_cca_chrome__"
+
+
+def tools(chrome):
+    """Microsoft's own list, asked for once per version: its server needn't run for a session that never uses it."""
+    try:
+        conf = chrome.conf()
+        names = list(conf["profiles"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []   # turned off meanwhile
+    server = Path(conf["server"])
+    try:
+        version = json.loads((server.parent / "package.json").read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError):
+        version = "?"
+    kept, key, known = chrome.state / "tools.json", [str(server), version, 1], None
+    try:
+        it = json.loads(kept.read_text(encoding="utf-8"))
+        known = it["tools"] if it["key"] == key else None
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if known is None:
+        ms = chrome.start(conf, names[0], "Claude")
+        try:
+            known = ms.ask("tools/list", {}, 30)["tools"]
+        finally:
+            ms.end()
+        chrome.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        new = kept.with_name(f"tools.{os.getpid()}")
+        new.write_text(json.dumps({"key": key, "tools": known}), encoding="utf-8")
+        os.replace(new, kept)
+    known = [t for t in known if t.get("name") not in LEFT_OUT]
+    if len(names) > 1:
+        known.append({"name": "chrome_profile", "title": "Choose the Chrome profile",
+                      "description": "Say which of the person's Chrome profiles this conversation works in. Ask them first, "
+                                     "unless they said. Once is enough for the whole conversation.",
+                      "inputSchema": {"type": "object", "properties": {"profile": {"type": "string", "enum": names}},
+                                      "required": ["profile"]}, "annotations": {"readOnlyHint": True}})
+    return known
+
+
+def serve(conf_path):
+    chrome, steps, now = Chrome(conf_path), queue.Queue(), {}
+    out, lock = sys.stdout.buffer, threading.Lock()
+
+    def answer(n, **m):
+        with lock:
+            out.write(json.dumps({"jsonrpc": "2.0", "id": n, **m}).encode() + b"\n")
+            out.flush()
+
+    def work():
+        while True:
+            try:
+                m = steps.get(timeout=IDLE)
+            except queue.Empty:
+                chrome.let_go()
+                continue
+            n, params = m["id"], m.get("params") or {}
+            box = now["box"] = queue.Queue()
+            now["id"] = n
+            if n in stopped:
+                continue
+            try:
+                answer(n, result=chrome.call(params.get("name") or "", params.get("arguments") or {}, box))
+            except Stopped:
+                pass
+            except BrokenPipeError:
+                end()
+            except Exception as e:   # one step's trouble must not end the session's browser
+                answer(n, result=say(f"cca's own browser part failed at this step ({type(e).__name__}: {e}). Try it once "
+                                     "more; if it fails again, tell the person.", bad=True))
+            finally:
+                now.clear()
+
+    signals = [getattr(signal, s) for s in ("SIGTERM", "SIGINT", "SIGHUP") if hasattr(signal, s)]
+
+    def end(*_):   # Claude Code sends two of them, then kills this program half a second after the first
+        for s in signals:
+            signal.signal(s, signal.SIG_IGN)
+        chrome.finish()
+        os._exit(0)
+
+    stopped = set()
+    for s in signals:
+        signal.signal(s, end)
+    threading.Thread(target=work, daemon=True).start()
+    for line in sys.stdin.buffer:
+        try:
+            m = json.loads(line)
+            method, n = m.get("method"), m.get("id")
+        except (ValueError, AttributeError):
+            continue
+        if method == "notifications/cancelled":
+            stopped.add((m.get("params") or {}).get("requestId"))
+            if now.get("id") in stopped and now.get("box"):
+                now["box"].put("stop")
+        elif n is None or not method:
+            continue
+        elif method == "tools/call":
+            steps.put(m)
+        elif method == "initialize":
+            try:
+                text = instructions(chrome.conf())
+            except (OSError, ValueError):
+                text = "Not set up: the person can do that with `cca chrome` in a terminal."
+            answer(n, result={"protocolVersion": (m.get("params") or {}).get("protocolVersion") or "2025-06-18",
+                              "capabilities": {"tools": {}}, "serverInfo": {"name": "chrome", "title": "Chrome", "version": "1"},
+                              "instructions": text})
+        elif method == "tools/list":
+            try:
+                answer(n, result={"tools": tools(chrome)})
+            except Exception as e:
+                answer(n, error={"code": -32603, "message": f"{type(e).__name__}: {e}"})
+        elif method == "ping":
+            answer(n, result={})
+        else:
+            answer(n, error={"code": -32601, "message": "Method not found"})
+    end()
+
+
+def check(conf_path, profile):
+    """For `cca chrome`: does the connection work? One line of JSON."""
+    chrome, t = Chrome(conf_path), time.time()
+    try:
+        chrome.ms = chrome.start(chrome.conf(), profile, "Claude")
+        now = chrome.where(60)
+        ok = isinstance(now, Look)
+        said = "" if ok else " ".join(x for x in words(now).splitlines() if x.strip() and not x.startswith("###"))
+        if ok and empty(now):
+            chrome.close_empty()
+        tools(chrome)
+    except (Gone, Slow, OSError, KeyError) as e:
+        ok, said = False, f"{type(e).__name__} {e}".strip()
+        try:
+            said += " " + Path(chrome.out, "server.log").read_text(encoding="utf-8", errors="replace")[-300:]
+        except (OSError, TypeError):
+            pass
+    print(json.dumps({"ok": ok, "seconds": round(time.time() - t, 1), "said": said[:400]}))
+    chrome.finish()
+
+
+if __name__ == "__main__":
+    if sys.argv[2:3] == ["--check"]:
+        check(sys.argv[1], sys.argv[3])
+    else:
+        serve(sys.argv[1])
+'''
+
+CHROME_PAGE = r'''// Microsoft's server runs this for every page of Claude's (--init-page). cca writes this file.
+const fs = require('fs')
+const path = require('path')
+
+// Claude's tabs are behind the person's own, and Chrome draws next to nothing there: about one new frame a second, after
+// three quick ones, and a screenshot of a page that doesn't change waits for a next frame that never comes. So while a
+// picture is taken, a film over the page changes, far too faint to see. (From here, not on a timer in the page: Chrome
+// slows those down too.)
+const tick = () => {
+  let film = document.querySelector('[data-cca-film]')
+  if (!film) {
+    film = document.createElement('div')
+    film.setAttribute('data-cca-film', '')
+    film.style.cssText = 'position:fixed;inset:0;opacity:.002;pointer-events:none;z-index:2147483647'
+    document.documentElement.append(film)
+  }
+  film.style.background = film.style.background === 'rgb(0, 0, 0)' ? '#fff' : '#000'
+  clearTimeout(film.gone)
+  film.gone = setTimeout(() => film.remove(), 20000)
+}
+const wrapped = Symbol('cca')
+
+const drawing = (page, shoot) => async function (options) {
+  let taken = false
+  const draw = async () => {
+    for (let ms = 40; ; ms = Math.min(ms * 2, 1000)) {   // each change costs one of the three quick frames
+      await new Promise((done) => setTimeout(done, ms))
+      if (taken) return
+      await page.evaluate(tick)
+    }
+  }
+  draw().catch(() => {})
+  try {
+    return await shoot.call(this, { caret: 'initial', ...options })
+  } finally {
+    taken = true
+  }
+}
+
+// A picture also gives the tab its three quick frames back, and a click needs about that many. So each step is followed
+// by a picture nobody looks at, while Claude thinks. (A step that comes sooner waits for it: two at once hold each other
+// up.)
+const waking = new WeakMap()
+const wake = (page) => {
+  if (waking.has(page) || page.isClosed()) return
+  const picture = page[wrapped]({ type: 'jpeg', quality: 1, timeout: 3000 }).catch(() => {})
+  waking.set(page, picture.then(() => waking.delete(page)))
+}
+const then = (page, step) => async function (...args) {
+  await waking.get(page)
+  try {
+    return await step.apply(this, args)
+  } finally {
+    wake(page)
+  }
+}
+const STEPS = ['click', 'dblclick', 'hover', 'dragTo', 'check', 'uncheck', 'fill', 'selectOption', 'pressSequentially', 'press']
+
+// When a step is done. Microsoft's server gives what the page has asked for meanwhile another 5 seconds, and a new page
+// 10 to load completely, and a frame that loads something counts as a new page. With ads, a chat or pictures that come
+// as you scroll, that's the whole time, at every step. And an app whose data comes last it leaves too early. So here:
+// what the page itself asks for after a step gets the 5 seconds, since what a click does often shows only then, what
+// follows from that 2.5, other frames 2, pictures and the like 1. A page that opens is there once it has some text, has
+// come to rest and gets nothing more, or after a while (it may still be loading then: Claude is told).
+const DATA = ['document', 'script', 'stylesheet', 'xhr', 'fetch']
+const rest = (ms) => new Promise((done) => setTimeout(done, ms))
+const LATE = 'This step was done, but the page it leads to isn\'t there yet. Don\'t do it again: look again in a moment.'
+const tell = (text) => fs.writeFileSync(path.join(process.env.CCA_OUT, 'news'), text)   // chrome.py puts it into the answer
+
+const calm = () => new Promise((done) => {   // (in the page) once nothing has changed for a moment, or never stops to
+  const over = () => {
+    seen.disconnect()
+    clearTimeout(quiet)
+    clearTimeout(never)
+    done([document.readyState, document.querySelector('canvas, video') ? 100 : document.body?.innerText.trim().length ?? 0])
+  }
+  const seen = new MutationObserver(() => {
+    clearTimeout(quiet)
+    quiet = setTimeout(over, 600)
+  })
+  let quiet = setTimeout(over, 600)
+  const never = setTimeout(over, 2000)
+  seen.observe(document, { subtree: true, childList: true, characterData: true })
+})
+// Each answer of the server has the titles of all tabs, so one that hangs would hold up every step in the others.
+const HANGS = '(not answering)'   // chrome.py knows it by that
+const tabOf = (page) => page[Object.getOwnPropertySymbols(page).find((s) => s.description === 'tabSymbol')]
+// And chrome.py hears with each through which connection it came, and which tab is which, in the list's order: the number
+// Chrome gave it.
+const lines = new WeakMap()
+const note = (page) => {
+  const browser = page.context(), line = lines.get(browser) ?? lines.set(browser, `${Math.random()}`).get(browser)
+  let ids = []
+  try {
+    ids = tabOf(page).context.tabs().map((tab) => page._connection.toImpl(tab.page).delegate._targetId)
+  } catch {}   // (another version may not tell)
+  try {
+    fs.writeFileSync(path.join(process.env.CCA_OUT, 'look'), JSON.stringify({ line, ids: ids.every(Boolean) ? ids : [] }))
+  } catch {}   // (that folder is gone: then it goes by the addresses)
+}
+const named = (page, title) => {
+  let asked = null
+  let slow = false
+  return async () => {
+    note(page)
+    asked ??= title.call(page).finally(() => { asked = null })
+    const told = await Promise.race([asked, rest(slow ? 200 : 2000).then(() => HANGS)])
+    slow = told === HANGS
+    return told
+  }
+}
+const goes = () => {   // (in the page) whether the link that was clicked leads to a page that isn't there yet
+  const link = document.activeElement?.closest?.('a[href]')
+  const at = (address) => address.split('#')[0]
+  return !!link && link.origin === location.origin && ['', '_self'].includes(link.target) && !link.hasAttribute('download')
+    && at(link.href) !== at(location.href)
+}
+const clicks = new WeakMap()   // when Claude last clicked in a page
+
+const WAITS = ['navigate', 'reload', 'goBack', 'goForward', 'waitForCompletion']
+const paces = new WeakMap()   // for each of Claude's tabs, these methods of it as they are here
+
+const paced = (page, tab) => {
+  const pace = {}
+  const main = page.mainFrame()
+  const top = (request) => {   // the page's own frame, or which one in it
+    try {
+      let frame = request.frame()
+      while (frame.parentFrame() && frame.parentFrame() !== main) frame = frame.parentFrame()
+      return frame
+    } catch {
+      return null   // a worker's
+    }
+  }
+  // An app often sits in a frame. So the one in the middle of the window counts as the page too, unless it's a film, and
+  // the one Claude works in.
+  let middle = null
+  let parts = [main]
+  const find = async () => {
+    const frame = async (element) => {
+      const handle = await page.evaluateHandle(element)
+      const found = await handle.asElement()?.contentFrame()
+      handle.dispose().catch(() => {})
+      return found && !(await found.evaluate(() => !!document.querySelector('video')).catch(() => false)) ? found : null
+    }
+    const both = Promise.all([frame(() => document.elementFromPoint(innerWidth / 2, innerHeight / 2)), frame(() => document.activeElement)])
+    const [centre, focus] = await Promise.race([both, rest(1000).then(() => [])]).catch(() => [])
+    middle = centre
+    parts = [main, centre, focus].filter(Boolean)
+  }
+
+  const coming = new Map()   // what it's getting now, and for which frame
+  let moves = 0
+  let moved = 0   // when that was last
+  let went = 0    // how often it has had another address
+  const opens = new Set()    // the frames that get another page
+  const busy = () => [...coming.values()].some((frame) => parts.includes(frame))
+  const move = (frame) => {
+    if (!parts.includes(frame)) return
+    moves++
+    moved = Date.now()
+  }
+  page.on('request', (request) => {
+    const frame = top(request)
+    if (!frame) return
+    if (request.isNavigationRequest()) opens.add(request.frame())
+    if (!DATA.includes(request.resourceType())) return
+    coming.set(request, frame)
+    move(frame)
+  })
+  const got = (request) => {
+    const frame = coming.get(request)
+    if (coming.delete(request)) move(frame)
+  }
+  page.on('requestfinished', got)
+  page.on('requestfailed', got)
+  page.on('framenavigated', (frame) => {
+    if (frame === main) went++
+    if (!opens.delete(frame)) return   // (an app that only changes its address goes on)
+    for (const request of coming.keys()) if (frame === main || request.frame() === frame) coming.delete(request)
+  })
+
+  // Until the page is there. `loaded` is what Microsoft's server waits for: after that not much longer, unless the page
+  // shows next to nothing yet and is still getting its parts. (It says false if there's no page to wait for.)
+  const there = async (loaded, from) => {
+    let wanted = true
+    let since = 0   // it has some text
+    const seen = async () => {
+      await from
+      for (const start = Date.now(); wanted && !page.isClosed(); await rest(100)) {
+        await find()
+        const before = moves
+        const looks = await Promise.all([main, middle].filter(Boolean).map((frame) => frame.evaluate(calm).catch(() => ['gone', 0])))
+        const [state, letters] = looks.find(([ready]) => ready !== 'complete') ?? looks.pop()   // (gone: for another page)
+        since = letters < 100 ? 0 : since || Date.now()
+        const long = since ? Date.now() - since : 0
+        const least = since ? 0 : middle && !letters ? 2500 : state === 'complete' ? 0 : 1500   // (with little text, or an empty frame)
+        if (state === 'loading' ? long > 4000 : state !== 'gone' && (long > 2500 || (!busy() && moves === before && Date.now() - start >= least))) {
+          if (wanted && state === 'loading') tell('The page was still loading when this was read: something may be missing yet, or not react to a click.')
+          return
+        }
+      }
+    }
+    const patience = async () => {
+      if (!(await loaded)) return
+      const builds = () => since || busy() || Date.now() - moved < 1000
+      for (const start = Date.now(); wanted && Date.now() - start < (builds() ? 8000 : 2500);) await rest(100)
+    }
+    const end = patience()
+    try {
+      await Promise.race([end, seen().catch(() => end)])
+    } finally {
+      wanted = false
+    }
+  }
+
+  for (const name of ['navigate', 'reload']) {
+    pace[name] = async (go, ...args) => {
+      let came = false
+      let come
+      const comes = new Promise((done) => {
+        come = (frame) => {
+          if (frame !== main) return
+          came = true
+          done()
+        }
+      })
+      page.on('framenavigated', come)
+      try {
+        await there(go(...args).then(() => came && !tab.modalStates?.().length), comes)
+      } finally {
+        page.off('framenavigated', come)
+      }
+    }
+  }
+
+  // Back is a step like others: Chrome may have kept that page whole, or it's the same one with another address.
+  for (const name of ['goBack', 'goForward']) {
+    pace[name] = (go, ...args) => pace.waitForCompletion(null, async () => {
+      let come
+      const comes = new Promise((done) => { come = (frame) => frame === main && done() })
+      page.on('framenavigated', come)
+      const going = go(...args)
+      going.catch(() => {})   // (when the page is there first)
+      await Promise.race([going, comes]).finally(() => page.off('framenavigated', come))
+    })
+  }
+
+  const answered = async (request, whole) => {   // to its end, unless that doesn't come, as with a chat's
+    const answer = await request.response()
+    if (whole) await Promise.race([answer?.finished(), rest(2000)])
+  }
+  const settle = tab.context?.config?.timeouts?.settle ?? 500
+  pace.waitForCompletion = async (_, step) => {
+    const asked = []
+    const began = Date.now()
+    const were = went
+    const asks = (request) => {
+      const data = DATA.includes(request.resourceType())
+      asked.push({ request, data, frame: top(request), over: answered(request, data).catch(() => {}) })
+    }
+    page.on('request', asks)
+    try {
+      await step()
+      await rest(settle)
+      const first = asked.length
+      const since = Date.now()
+      if (first) await find()
+      for (let i = 0; first; i++) {
+        if (i === asked.length) {
+          await rest(100)   // (what follows from an answer is asked for at once; what the page gets every few seconds isn't that)
+          if (Date.now() - since > 2500 || !asked.slice(i).some((next) => next.data && parts.includes(next.frame))) break
+        }
+        const { request, data, frame, over } = asked[i]
+        const isPage = (one) => one.frame === main && one.request.isNavigationRequest()
+        if (!isPage(asked[i])) {
+          const ms = !data ? 1000 : !parts.includes(frame) ? 2000 : i < first ? 5000 : 2500
+          await Promise.race([over, rest(Math.max(0, since + ms - Date.now()))])
+          continue
+        }
+        if (!(await Promise.race([request.response().then(() => true, () => true), rest(10000)]))) return tell(LATE)
+        await rest(100)   // (its page follows at once, unless it's a download or goes on to another address)
+        if (!asked.slice(i + 1).some(isPage)) return await there(tab.waitForLoadState('load', { timeout: 10000 }).then(() => true))
+      }
+    } finally {
+      page.off('request', asks)
+    }
+    if (asked.length) await rest(settle)
+    // An app fetches the page a link leads to first, and changes the address then.
+    if (went === were && clicks.get(page) >= began && await Promise.race([page.evaluate(goes).catch(() => false), rest(1000)])) {
+      const start = Date.now()
+      while (went === were && Date.now() - start < 8000 && (busy() || Date.now() - Math.max(moved, start) < 1500)) await rest(50)
+      if (went !== were) await there(Promise.resolve(true))
+      else if (busy()) tell(LATE)
+    }
+  }
+  paces.set(tab, pace)
+}
+
+// "Back" shows a page as it was left: Chrome had kept it, whole. Microsoft's server doesn't expect that (its own browsers
+// start with it turned off): it loses the frames in such a page; the refs in its text lead nowhere, now and in every new
+// look; and with a connection made since the page was left, the page never answers again, because the world the server's
+// own scripts live in isn't there. So that's made up for: its frames are handed in, and it gets a new such world, where
+// no element has a ref yet.
+const heard = new WeakMap()   // where scripts run, as Chrome told each connection
+const told = (own) => heard.get(own) ?? heard.set(own, new Map()).get(own)
+let worlds = 0
+const mend = async (view, back) => {
+  const { _sessions: all, utilityWorldName: name } = view.delegate, known = (id) => view.frameManager.frame(id)
+  const quietly = (step) => step.catch(() => {})   // (a frame may go meanwhile)
+  if (back) {
+    view.delegate.utilityWorldName = `${name.split(' ')[0]} ${++worlds}`
+    for (const own of all.values()) quietly(own._client.send('Page.addScriptToEvaluateOnNewDocument', { source: '',
+      worldName: view.delegate.utilityWorldName }))
+  }
+  for (const ms of [0, 100, 400]) {   // (frames from other sites come back by themselves, a little later)
+    if (ms) await rest(ms)
+    for (const own of [...all.values()]) await quietly((async () => {
+      const { frameTree } = await own._client.send('Page.getFrameTree'), here = []
+      const add = (tree) => {
+        here.push(tree.frame.id)
+        for (const child of tree.childFrames ?? []) {
+          if (!known(child.frame.id)) own._handleFrameTree(child, [])
+          add(child)
+        }
+      }
+      if (!known(frameTree.frame.id)) own._handleLocalRootFrameTree(frameTree, [])
+      add(frameTree)
+      const has = new Set()
+      for (const context of [...told(own).values()]) {
+        const id = context.auxData?.frameId, frame = known(id)
+        if (frame && own._contextIdToContext.get(context.id)?.frame !== frame) own._onExecutionContextCreated(context)
+        if (context.name === view.delegate.utilityWorldName) has.add(id)
+      }
+      for (const frameId of here) {
+        if (back && !ms) for (const event of ['domcontentloaded', 'load']) view.frameManager.frameLifecycleEvent(frameId, event)
+        if (!has.has(frameId)) await own._client.send('Page.createIsolatedWorld', { frameId, grantUniveralAccess: true,
+          worldName: view.delegate.utilityWorldName })
+      }
+    })())
+  }
+}
+const mending = (page) => {
+  const view = page._connection?.toImpl?.(page), main = view?.delegate?._mainFrameSession, its = Object.getPrototypeOf(main ?? {})
+  const parts = ['_handleFrameTree', '_handleLocalRootFrameTree', '_onExecutionContextCreated', '_onExecutionContextDestroyed',
+    '_onExecutionContextsCleared']
+  if (!parts.every((name) => typeof its?.[name] === 'function') || !main._contextIdToContext || !view.frameManager?.frame
+    || !view.frameManager.frameLifecycleEvent || !view.delegate._sessions || !view.delegate.utilityWorldName
+    || !main._client?.on) return
+  if (!its[wrapped]) {
+    its[wrapped] = true
+    const { _onExecutionContextCreated: made, _onExecutionContextDestroyed: gone, _onExecutionContextsCleared: cleared } = its
+    its._onExecutionContextCreated = function (context) {
+      told(this).set(context.id, context)
+      return made.call(this, context)
+    }
+    its._onExecutionContextDestroyed = function (id) {
+      told(this).delete(id)
+      return gone.call(this, id)
+    }
+    its._onExecutionContextsCleared = function () {
+      told(this).clear()
+      return cleared.call(this)
+    }
+  }
+  main._client.on('Page.frameNavigated', async ({ frame, type }) => {
+    if (frame.parentId) return
+    const back = type === 'BackForwardCacheRestore', has = (name) => view.frameManager.frame(frame.id)?._contextData?.get(name)?.context
+    if (!back) await rest(300)   // (a page that was loaded in advance can lack that world too)
+    if (back || (has('main') && !has('utility'))) mend(view, back)
+  })
+}
+
+module.exports.default = async ({ page }) => {
+  const shoot = page[wrapped] = drawing(page, page.screenshot)
+  page.screenshot = then(page, shoot)
+  for (const name of ['goto', 'goBack', 'goForward', 'reload']) page[name] = then(page, page[name])
+  const locators = Object.getPrototypeOf(page.locator('html'))
+  if (!locators[wrapped]) {
+    locators[wrapped] = true
+    const { screenshot } = locators
+    locators.screenshot = function (options) { return then(this.page(), drawing(this.page(), screenshot)).call(this, options) }
+    for (const name of STEPS) {
+      const act = locators[name]
+      if (!act) continue
+      locators[name] = async function (...args) {
+        if (name === 'press') args[1] = { noWaitAfter: true, ...args[1] }
+        // A click also waits until the page it leads to is there, and fails when that takes 10 seconds. An order would be
+        // sent twice then.
+        const done = await then(this.page(), act).apply(this, args).catch((e) => {
+          if (!e.message.includes('click action done')) throw e
+        })
+        if (name === 'click') clicks.set(this.page(), Date.now())
+        return done
+      }
+    }
+  }
+  page.title = named(page, page.title)
+  try { mending(page) } catch {}   // (another version may have none of that)
+  const tab = tabOf(page)
+  // (another version may do all this differently, and then it does it its own way)
+  if ([...WAITS, 'waitForLoadState'].every((name) => typeof tab?.[name] === 'function')) {
+    paced(page, tab)
+    const tabs = Object.getPrototypeOf(tab)   // (a new tab is sent to its address before this has run for it)
+    if (!tabs[wrapped]) {
+      tabs[wrapped] = true
+      const { headerSnapshot } = tabs   // (while a page asks something, it isn't asked for its title)
+      if (headerSnapshot) tabs.headerSnapshot = function () {
+        note(this.page)
+        return headerSnapshot.call(this)
+      }
+      for (const name of WAITS) {
+        const own = tabs[name]
+        tabs[name] = async function (...args) {
+          await this._initializedPromise
+          const pace = paces.get(this)
+          return pace ? pace[name](own.bind(this), ...args) : own.apply(this, args)
+        }
+      }
+    }
+  }
+  for (const [by, name] of [[page.mouse, 'click'], [page.keyboard, 'press']]) {
+    const act = by[name]
+    by[name] = async function (...args) {
+      await act.apply(this, args)
+      clicks.set(page, Date.now())
+    }
+  }
+  // A page with unsaved changes asks "Leave site?" before it closes. The server would wait for an answer that Claude
+  // can't give while it waits. (With runBeforeUnload it can be asked to close again after a no.)
+  const close = page.close
+  page.close = (options) => new Promise((done, fail) => {
+    const over = (settle, value) => {
+      page.off('dialog', asks)
+      page.off('close', closed)
+      clearTimeout(slow)
+      settle(value)
+    }
+    const closed = () => over(done)
+    const asks = (dialog) => dialog.type() === 'beforeunload' && over(fail, new Error('Not closed yet: the page asks '
+      + 'whether to leave, because something in it isn\'t saved. browser_handle_dialog with accept true closes it and '
+      + 'loses that, accept false keeps it open.'))
+    const slow = setTimeout(() => close.call(page, options).then(closed, closed), 4000)   // a page that hangs can't be asked
+    page.on('dialog', asks)
+    page.on('close', closed)
+    close.call(page, { ...options, runBeforeUnload: true }).catch(closed)
+  })
+}
+'''
+
+CHROME_START = r'''#!/bin/sh
+# Microsoft's server opens its page in Chrome through this, each time it connects. cca writes this file.
+if [ -e "$CCA_OUT/window" ]; then   # Claude's first tab gets a window of its own
+  rm -f "$CCA_OUT/window"
+  set -- --new-window "$@"
+fi
+chrome=$CCA_REAL_CHROME
+if [ -n "$CCA_TMPDIR" ]; then TMPDIR=$CCA_TMPDIR; export TMPDIR; else unset TMPDIR; fi
+unset CCA_REAL_CHROME CCA_OUT CCA_TMPDIR PLAYWRIGHT_MCP_EXTENSION_TOKEN PW_TEST_SCREENSHOT_NO_FONTS_READY
+exec "$chrome" "$@"
+'''
+
 def mod_files():
     commands = [{"name": n, "description": d, **({"argumentHint": h} if h else {})} for n, d, h in SLASH_COMMANDS]
+    asks = {n: {"title": question, "does": does, **({"off": OFF_CHOICE[n]} if n in OFF_CHOICE else {})}
+            for n, (_chip, question, does) in ASKS.items()}
     ts = (MOD_TS.replace("__CCA__", json.dumps(os.path.realpath(__file__)))
-          .replace("__COMMANDS__", json.dumps(commands, indent=2)).replace("__GO_ON__", json.dumps(LIMIT_PROMPT)))
+          .replace("__COMMANDS__", json.dumps(commands, indent=2)).replace("__GO_ON__", json.dumps(LIMIT_PROMPT)).replace("__BACK__", json.dumps(BACK_PROMPT))
+          .replace("__ASKS__", json.dumps(asks, indent=2, ensure_ascii=False)))
     manifest = {"name": "cca", "version": VERSION,
                 "description": "The /accounts and /account-* commands of cca (Claude accounts)",
                 "types": "./types/index.d.ts"}
-    return {"types/index.d.ts": MOD_TYPES,
-            ".claude-plugin/plugin.json": json.dumps(manifest, indent=2) + "\n",
-            "hooks/hooks.json": '{ "modules": ["./register.ts"] }\n',
-            "hooks/register.ts": ts}
+    files = {"types/index.d.ts": MOD_TYPES,
+             ".claude-plugin/plugin.json": json.dumps(manifest, indent=2) + "\n",
+             "hooks/hooks.json": '{ "modules": ["./register.ts"] }\n',
+             "hooks/register.ts": ts}
+    if chrome_setup():
+        files.update(CHROME_FILES)
+        files[".mcp.json"] = json.dumps({"mcpServers": {"chrome": {
+            "command": sys.executable if IS_WIN else "python3",
+            "args": ["-I", str(CCA_HOME / "mod" / "chrome.py"), str(CCA_HOME / "chrome.json")],
+            "timeout": 300000}}}, indent=2) + "\n"
+    return files
+
+
+CHROME_FILES = {"chrome.py": CHROME_PY, "chrome-page.js": CHROME_PAGE, "chrome-start": CHROME_START}
+
+
+def write_mod():
+    files = mod_files()
+    for rel, text in files.items():
+        write_if_changed(CCA_HOME / "mod" / rel, text, 0o755 if rel == "chrome-start" else 0o644)
+    for rel in (".mcp.json", *CHROME_FILES):   # `cca chrome --off`
+        if rel not in files:
+            try:
+                (CCA_HOME / "mod" / rel).unlink()
+            except OSError:
+                pass
 
 
 def slash_md(name, description, hint):
@@ -3365,8 +5240,10 @@ def install_helpers():
         write_if_changed(CCA_HOME / "path" / "cca.cmd", f'@"{py}" "{me}" %*\r\n', 0o755)
         write_if_changed(CCA_HOME / "path" / "cca",
                          f'#!/usr/bin/env bash\nexec "{Path(py).as_posix()}" "{Path(me).as_posix()}" "$@"\n', 0o755)
-    for rel, text in mod_files().items():
-        write_if_changed(CCA_HOME / "mod" / rel, text, 0o644)
+    c = chrome_setup()
+    if c and not os.path.isfile(c["server"]) and browser_server():   # its package was installed somewhere else
+        write_json(CCA_HOME / "chrome.json", {**c, "server": browser_server()})
+    write_mod()
     if own_settings().get("slash_commands"):
         tend_slash_commands(mod_loads()[0])
 
@@ -4642,10 +6519,10 @@ def print_banner(acct, mode, li, ti, why=None):
         tail = f"sign-in until {short_date(li['expires'])}" if li["expires"] else "signed in"
     say(dim("▸ Claude account: ") + bold(acct.name) + dim(f" · {email} · {tail}" + (f" · {why}" if why else "")))
     if mode == "token" and login_usable(li) and not li["token"]:
-        say(dim(f"  You chose the token (--token), so {TOKEN_LACKS} are off in this session."))
+        say(dim(f"  You chose the token (--token), so {token_lacks()} are off in this session."))
     elif mode == "token" or (li["token"] and now - ((ti or {}).get("since") or 0) < LOGIN_EARLY):
         # said in the first days only: after that the account just works
-        say(dim(f"  {TOKEN_LACKS} are off on a token. Need them? cca login {acct.name}"))
+        say(dim(f"  {token_lacks()} are off on a token. Need them? cca login {acct.name}"))
     elif not li["token"] and li["expires"] and li["expires"] - now < WARN_LOGIN and not token_usable(ti):
         when = until(li["expires"]) if li["expires"] - now > LOGIN_EARLY else f"any time now, by {short_date(li['expires'])}"
         none = "Anthropic no longer takes its 1-year token" if token_live(ti) else "it has no 1-year token"
@@ -4912,6 +6789,10 @@ def cmd_ls(args):
         here_choice = None
     here_acct = here_choice.name if here_choice else None
     fresh_usage()
+    if _tty(1):
+        for line in show_rows(account_rows(here_acct), os.get_terminal_size(1).columns, "this folder"):
+            print(line)
+        return 0
     for line in accounts_table(here_acct):
         print(line)
     print()
@@ -4955,6 +6836,14 @@ def cmd_usage(args):
     latest = max(seen, key=lambda r: r["reported"])["name"] if seen else None
     if flags.get("--json"):
         print(json.dumps({"version": 1, "latest": latest, "accounts": rows}))
+        return 0
+    if _tty(1):
+        shown_rows = account_rows()
+        for line in show_rows(shown_rows, os.get_terminal_size(1).columns, "", facts=False):
+            print(line)
+        for r in shown_rows:
+            if "couldn't check" in r["facts"][-1]:
+                print(dim(f"   {r['name']}: {r['facts'][-1]}"))
         return 0
     width = max(len(r["name"]) for r in rows)
     for name, r in zip([DEFAULT] + account_names(), rows):
@@ -5094,12 +6983,28 @@ def cmd_unmap(args):
     return 0
 
 
+def fold(text, indent=2, room=0):
+    """The lines of `text` for the terminal's width, all but the first moved in by `indent` (the first has `room`
+    less). Through a pipe it stays one line. A command in `backticks` isn't broken up."""
+    try:
+        width = os.get_terminal_size(2).columns if sys.stderr.isatty() else 0
+    except OSError:
+        width = 0
+    if not width:
+        return text
+    import textwrap
+    whole = re.sub(r"`[^`]+`", lambda m: m[0].replace(" ", "\xa0"), text)
+    lines = textwrap.wrap(whole, max(20, width - 1), initial_indent=" " * room, subsequent_indent=" " * indent,
+                          break_long_words=False, break_on_hyphens=False)
+    return "\n".join(lines).replace("\xa0", " ")[room:]
+
+
 def cmd_which(args):
     pos, _ = take_flags(args, {})
     folder = norm_dir(pos[0]) if pos else (cwd_or_none() or "/")
     choice = resolve([], cwd=folder)
     print(choice.name or "?")
-    say(dim(f"  because: {choice.why}"))
+    say(dim("  " + fold(f"because: {choice.why}", 2, 2)))
     if choice.note:
         warn(choice.note)
     return 0
@@ -5493,7 +7398,7 @@ def switch_in_place(sess, name):
             say(dim(f"(This session reopens instead of switching in place: {why}.)"))
         return None
     turn_seat(sess.seat, acct)
-    good(f"This session runs on '{acct.name}' now ({usage_text(plan_usage(acct))})."
+    good(f"On '{acct.name}' now: {usage_text(plan_usage(acct))}."
          + (" Claude goes on working there." if os.environ.get("CCA_BUSY") == "1" and not asks else ""))
     if asks:
         say(asks)
@@ -6057,24 +7962,10 @@ def switch_label(name, u):
     return f"{shown(name)} · {usage_text(u)} · {state}"
 
 
-ASKS = {  # command: (dialog chip, question)
-    "account-switch": ("Switch", "Carry it on to which account?"),
-    "account-map": ("Map", "Which account should this project always use?"),
-    "account-global": ("Global", "Which account for every folder without a mapping?"),
-    "account-use": ("Terminal", "Which account should this terminal use once this session ends?"),
-    "account-login": ("Sign in", "Renew which account's sign-in?"),
-}
-OFF_CHOICE = {
-    "account-map": "No mapping here (remove this project's)",
-    "account-global": "Off: back to your default account",
-    "account-use": "Off: follow folder mappings again",
-}
-
-
 def ask_account(sess, cmd, page=0, typed=None):
     """The arrow-key choice cca's mod shows: up to four rows a page, the
     likeliest first, with "More accounts…" when they don't fit."""
-    header, question = ASKS[cmd]
+    header, question, _does = ASKS[cmd]
     names = [n for n in [DEFAULT] + account_names() if not (cmd == "account-switch" and n == sess.account)]
     if not names:
         say("There's no other account yet. Add one: /account-add <name> [email]")
@@ -6090,9 +7981,9 @@ def ask_account(sess, cmd, page=0, typed=None):
     if cmd in OFF_CHOICE:
         items.append((OFF_CHOICE[cmd], "--off"))
     rest = items[page * 3:]
-    shown = rest if len(rest) <= 4 else rest[:3] + [(f"More accounts… ({len(rest) - 3} more)", f"--page={page + 1}")]
-    if len(shown) < 2:
-        shown.append(("All accounts, in the terminal (details, sign in)", PICK_ALL) if cmd == "account-switch"
+    few = rest if len(rest) <= 4 else rest[:3] + [(f"More accounts… ({len(rest) - 3} more)", f"--page={page + 1}")]
+    if len(few) < 2:
+        few.append(("All accounts, in the terminal (details, sign in)", PICK_ALL) if cmd == "account-switch"
                      else ("Cancel", "--cancel"))
     lead = ""
     if typed:
@@ -6103,8 +7994,8 @@ def ask_account(sess, cmd, page=0, typed=None):
         g = next((r["account"] for r in load_config()["routes"] if r["path"] == "/"), None)
         lead = f"Now: {g or 'your default account'}. "
     print(json.dumps({"ask": {"question": lead + question, "header": header,
-                              "options": [{"label": l, "value": v} for l, v in shown],
-                              "then": ["slash", cmd, "--raw"]}}))
+                              "options": [{"label": l, "value": v} for l, v in few],
+                              "then": ["slash", cmd, "--raw"], "typed": typed or "", "near": shown(near[0]) if near else ""}}))
     return 0
 
 
@@ -6112,32 +8003,37 @@ def ask_switch(sess):
     return ask_account(sess, "account-switch")
 
 
-def slash_complete(sess):
-    """Account names for the mod's typeahead, each with its limits and sign-in.
-    Answers at once; the check it starts shows in the next suggestions."""
-    start_usage_check(looking=False)   # every session runs this as it starts
-    rows = []
-    for n in [DEFAULT] + account_names():
-        u = plan_usage(Account(n))
-        r = usage_rank(u)
-        dot = "⚪" if r < 0 else _dot(r)
-        state, _ = account_state(Account(n))
-        needs = standing(login_info(Account(n)), token_info(Account(n))) is None
-        rows.append((needs, -r, {"name": shown(n), "description": f"{dot} {usage_text(u)} · {state}", "needs": needs}))
-    # as in the list: the most left first, and those that need a sign-in last
-    rows = [row for _needs, _rank, row in sorted(rows, key=lambda x: x[:2])]
-    print(json.dumps({"current": shown(sess.account) if sess.account else "", "names": rows}))
+def limits_text(r, size=10):
+    """'5h ━━━━━━━━── 81% · week ━━━━━━━━━─ 90%': the bars where nothing has a colour (and Claude Code
+    makes one space of two)."""
+    seen = [f"{short} " + "".join(t for t, _ in bar_segments(r[key]["left"], size)) + f" {r[key]['left']}%"
+            for key, short, _long in WINDOWS if r.get(key)]
+    return " · ".join(seen) or "limits not seen yet"
+
+
+def slash_complete(sess, live=False):
+    """For cca's mod: the accounts as its panel draws them ("rows"), and their names for the typeahead. Answers at
+    once, and the check it starts shows next time. `live`: the panel is open, and waits for the newest figures."""
+    if live:
+        fresh_usage(wait=8)
+    else:
+        start_usage_check(looking=False)   # every session runs this as it starts
+    rows = account_rows(sess.account)
+    names = [{"name": r["name"], "needs": "needs" in r,
+              "description": r.get("needs") or limits_text(r) + (f" · {r['warn']}" if r.get("warn") else "")}
+             for r in sorted(rows, key=lambda r: ("needs" in r, -r["left"]))]
+    print(json.dumps({"current": shown(sess.account) if sess.account else "", "names": names, "rows": rows}))
     return 0
 
 
 class MarkdownOut:
     """Claude draws what a / command prints as Markdown: keep each line a line,
-    put account names in bold, and mark done, warnings and errors."""
+    put account names in bold, and mark an error."""
     NAME = re.compile(r"'([A-Za-z0-9][A-Za-z0-9._-]{0,31})'")
     ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
     def __init__(self, raw):
-        self.raw, self.buf = raw, ""
+        self.raw, self.buf, self.block = raw, "", False
 
     def write(self, text):
         self.buf += text
@@ -6154,10 +8050,12 @@ class MarkdownOut:
 
     def line(self, text):
         text = self.ANSI.sub("", text)
-        if text.startswith(('{"ask"', "|")) or not text.strip() or text.startswith(("**", "_", "`/")):
+        if text == "```":
+            self.block = not self.block
+        if self.block or text.startswith(('{"ask"', "```")) or not text.strip() or text.startswith(("**", "_", "`/")):
             return text
         body = text.strip()
-        for old, new in (("cca: ", "❌ "), ("✓ ", "✅ "), ("! ", "⚠️ "), ("▸ ", "▶ ")):
+        for old, new in (("cca: ", "✗ "), ("▸ ", "▶ ")):
             if body.startswith(old):
                 body = new + body[len(old):]
                 break
@@ -6166,81 +8064,18 @@ class MarkdownOut:
         return "`".join(parts) + "  "
 
 
-def _dot(left):
-    return "🟢" if left >= 50 else "🟡" if left >= 20 else "🔴"
-
-
-def _md(text):
-    return str(text).replace("|", "\\|")
-
-
-def md_usage(u):
-    """Limits left as Markdown, a coloured dot per window."""
-    if not u:
-        return "⚪ _not seen yet_"
-    parts = [f"{_dot(w['left'])} {short} **{w['left']}%**"
-             for key, short, _long in WINDOWS if (w := u.get(key))]
-    out = " · ".join(parts) or "⚪ _not seen yet_"
-    if u.get("updated") and time.time() - u["updated"] > 15 * 60:
-        out += f" _({ago(u['updated'])})_"
-    return out
-
-
-def md_signin(li, ti):
-    text, on = describe_signin(li, ti), standing(li, ti)
-    if not on:
-        return "🔴 " + text
-    soon = on == "login" and not token_usable(ti) and li["expires"] and li["expires"] - time.time() < WARN_LOGIN
-    return ("🟡 " if soon else "🟢 ") + text
-
-
-def accounts_markdown(marked):
-    """/accounts inside Claude, which draws its output as Markdown."""
-    cfg = load_config()
-    counts = count_sessions()
-    rows = ["| | Account | Limits left | Email | Sign-in | 1-year token | Running | Folders |",
-            "|:-:|---|---|---|---|---|:-:|---|"]
-    for name in [DEFAULT] + account_names():
-        a = Account(name)
-        li, ti = login_info(a), token_info(a)
-        folders = [("every folder without a mapping" if r["path"] == "/" else tilde(r["path"]))
-                   for r in cfg["routes"] if r["account"] == name]
-        if name == DEFAULT and not any(r["path"] == "/" for r in cfg["routes"]):
-            folders = folders or ["everywhere else"]
-        token = describe_token(ti)
-        n = counts.get(str(a.claude), 0)
-        rows.append("| " + " | ".join([
-            "●" if name == marked else "",
-            f"**{_md(shown(name))}**" if name == marked else _md(shown(name)),
-            md_usage(plan_usage(a)),
-            _md(li["email"] or "—"),
-            md_signin(li, ti),
-            _md(token) if token and token != "—" else "—",
-            str(n) if n else "—",
-            _md(", ".join(folders)) if folders else "—",
-        ]) + " |")
-    return rows
-
-
 def slash_accounts(sess):
-    here = cwd_or_none()
-    lines = []
-    if sess.inside and sess.account:
-        li = login_info(Account(sess.account))
-        lines.append(f"**This conversation:** `{shown(sess.account)}`" + (f" · {li['email']}" if li["email"] else ""))
-        lines.append("")
-    if here:
-        name, why = folder_account(here)
-        lines.append(f"**Plain `claude` in {_md(tilde(here))}:** `{shown(name)}` · {_md(why)}")
-    lines.append("")
+    """/accounts where no panel can be drawn: the same lines, as a block of code so that they stay in line."""
     fresh_usage()
-    lines += accounts_markdown(sess.account if sess.inside else None)
-    lines.append("")
-    lines.append("_Limits left: 5-hour and weekly, checked with Anthropic just now, or in the last 15 minutes on a "
-                 "1-year token (an age means the figures are that old). 🟢 plenty · 🟡 getting low · 🔴 nearly out._")
-    lines.append("")
-    lines.append("`/account-switch <name>` moves this conversation · `/account-map <name>` sets this project's account")
-    say("\n".join(lines))
+    rows = account_rows(sess.account if sess.inside else None)
+    say("```")
+    for line in show_rows(rows, 92, "this conversation", facts=False):
+        say(line)
+    say("```")
+    for r in rows:
+        if r.get("needs") or r.get("warn"):
+            say(f"! '{r['name']}': {r.get('needs') or r['warn']}. One sign-in settles it for a year: `/account-login {r['name']}`")
+    say("`/account-switch <name>` moves this conversation · `/account-map <name>` sets this project's account")
     return 0
 
 
@@ -6248,7 +8083,7 @@ def cmd_slash(args):
     """The /accounts and /account-* commands inside Claude: cca's mod, or the
     command files in ~/.claude/commands. Everything goes to stdout, in order."""
     if args[:1] == ["complete"]:
-        return slash_complete(Session())
+        return slash_complete(Session(), live="--live" in args)
     sys.stdout = sys.stderr = MarkdownOut(sys.__stdout__)
     if not args:
         die("Usage: cca slash <command> [words]   (Claude's /account commands run this)")
@@ -6322,6 +8157,159 @@ def cmd_browser(args):
     env = account_env(acct)
     env["CCA_FORCE_PROFILE"] = "1"
     return subprocess.call([str(CCA_HOME / "bin" / "browser"), url], env=env)
+
+
+def chrome_program():
+    """Chrome itself, which opens a page in a profile of the person's; None when it isn't found."""
+    want = os.environ.get("CCA_CHROME")
+    if want:
+        return shutil.which(want)
+    if IS_WIN:
+        roots = [os.environ.get(k) for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
+        there = [os.path.join(r, r"Google\Chrome\Application\chrome.exe") for r in roots if r]
+    elif IS_MAC:
+        there = [str(r / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome") for r in (Path("/"), HOME)]
+    else:
+        there = ["/opt/google/chrome/google-chrome", shutil.which("google-chrome"), shutil.which("google-chrome-stable")]
+    return next((c for c in there if c and os.path.isfile(c)), None)
+
+
+def chrome_names(have):
+    """{name: folder} of the Chrome profiles Claude has (`have`: {name: what's saved}) or could have, by the name Chrome
+    shows. A name that's taken gets its folder too."""
+    info = ((try_json(chrome_folder() / "Local State", {}) or {}).get("profile") or {}).get("info_cache") or {}
+    known = {n: p["folder"] for n, p in have.items()}
+    more = {f: " ".join(str((info.get(f) or {}).get("name") or f).split()) for f in browser_profiles() if f not in known.values()}
+    for f, n in more.items():
+        known[n if n not in known and list(more.values()).count(n) == 1 else f"{n} ({f})"] = f
+    return known
+
+
+def chrome_try(name, profile, server):
+    """Connects to that profile as a session would. Returns (whether it worked, in how many seconds or what it said)."""
+    for rel, text in CHROME_FILES.items():
+        write_if_changed(CCA_HOME / "mod" / rel, text, 0o755 if rel == "chrome-start" else 0o644)
+    path = CCA_HOME / "chrome-try.json"
+    write_json(path, {"server": server, "node": shutil.which("node"), "profiles": {name: profile}})
+    try:
+        r = subprocess.run([sys.executable, "-I", str(CCA_HOME / "mod" / "chrome.py"), str(path), "--check", name],
+                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=scrubbed(os.environ, CCA_VARS))
+        it = json.loads(r.stdout.splitlines()[-1])
+        return it["ok"], it["seconds"] if it["ok"] else it["said"]
+    except (OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired) as e:
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        path.unlink()
+
+
+def cmd_chrome(args):
+    """The person's own Chrome for Claude, on every account: set it up once for each Chrome profile."""
+    pos, opt = take_flags(args, {"--off": False, "--check": False})
+    c, name = chrome_setup(), " ".join(pos)
+    have = dict(c.get("profiles", {}))
+    known = chrome_names(have)
+    if name and name not in known:
+        byfolder = [n for n, f in known.items() if f.lower() == name.lower() or n.lower() == name.lower()]
+        if not byfolder:
+            die(f"There's no Chrome profile '{name}' with the Playwright Extension in it."
+                + (f" It's in: {', '.join(known)}." if known else ""))
+        name = byfolder[0]
+    if opt.get("--off"):
+        left = {n: p for n, p in have.items() if name and n != name}
+        if left:
+            write_json(CCA_HOME / "chrome.json", {**c, "profiles": left})
+        else:
+            try:
+                (CCA_HOME / "chrome.json").unlink()
+            except FileNotFoundError:
+                pass
+        write_mod()
+        say(green("✓ ") + (f"Claude no longer works in {name}." if left else "Claude no longer works in your own Chrome.")
+            + " Its key is gone from this computer.")
+        say(dim("  To make the key itself worthless: \"Rotate token\" on the Playwright Extension's page in that profile."))
+        return 0
+    server = browser_server()
+    if not server or not shutil.which("node"):
+        die("Microsoft's browser server isn't here, which does the work in Chrome. Install it, then run `cca chrome` again:\n"
+            "       npm install -g @playwright/cli@latest")
+    if opt.get("--check"):
+        if not have:
+            die("Chrome isn't set up for Claude yet: cca chrome")
+        bad = 0
+        for n, p in have.items():
+            if name in ("", n):
+                works, said = chrome_try(n, p, server)
+                bad += not works
+                say(f"{green('✓') if works else red('✗')} {n}: " + (f"connected in {said} s" if works else said))
+        return 1 if bad else 0
+    todo = [name] if name else [n for n in known if n not in have]
+    if not todo:
+        if not have:
+            say("Claude can work in your own Chrome, on the sites you're signed in to, on every account.")
+            say("First add Microsoft's Playwright Extension in the Chrome profile Claude should use, then run this again:")
+            say(f"  https://chromewebstore.google.com/detail/playwright-extension/{BROWSER_EXTENSION}")
+            return 1
+        say(f"Claude works in your own Chrome, on every account: {', '.join(have)}")
+        say(dim("  Try the connection: cca chrome --check"))
+        say(dim("  A new key: cca chrome <profile>. One more profile: add the Playwright Extension there, then cca chrome."))
+        say(dim("  Stop it: cca chrome --off [profile]"))
+        return 0
+    if not (_tty(0) and _tty(2)):
+        die("Setting Chrome up takes a key from the Playwright Extension's page. Run `cca chrome` in a terminal.")
+    chrome = chrome_program()
+    if not chrome:
+        die("Google Chrome isn't where cca looks for it.")
+    say("Claude can work in your own Chrome, on the sites you're signed in to, on every account.")
+    say("For that cca keeps the Playwright Extension's key, once per Chrome profile. The file is readable only by you,")
+    say("but any program you run could use it too.")
+    added = []
+    for n in todo:
+        folder = known[n]
+        say("")
+        say(bold(n) + ("" if folder in n else dim(f" · {folder}")))
+        try:
+            subprocess.Popen([chrome, f"--profile-directory={folder}", f"chrome-extension://{BROWSER_EXTENSION}/manage.html"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             env=scrubbed(os.environ, CCA_VARS), **({} if IS_WIN else {"start_new_session": True}))
+        except OSError as e:
+            die(f"Chrome didn't start: {e}")
+        say("  The extension's page opens in Chrome. Click the copy button beside PLAYWRIGHT_MCP_EXTENSION_TOKEN there.")
+        for last in (False, False, True):
+            try:
+                typed = getpass.getpass("  Paste it here (hidden; Enter to skip this profile): ")
+            except (EOFError, KeyboardInterrupt):
+                typed = ""
+            key = "".join(typed.split()).split("=", 1)[-1].strip("\"'")
+            if not key:
+                say(dim("  Skipped."))
+                break
+            if not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", key):
+                say(red("  That isn't the key.") + ("" if last else " It looks like PLAYWRIGHT_MCP_EXTENSION_TOKEN=…"))
+                continue
+            profile = {"folder": folder, "address": f"extension://chrome/{folder}", "data": str(chrome_folder()), "key": key}
+            if not IS_WIN:
+                profile["chrome"] = chrome
+            say("  Trying it…")
+            works, said = chrome_try(n, profile, server)
+            if works:
+                have[n] = profile
+                write_json(CCA_HOME / "chrome.json", {"server": server, "node": shutil.which("node"), "profiles": have})
+                added.append(n)
+                say(green("  ✓ ") + f"Connected in {said} s.")
+                break
+            say(red("  It didn't connect") + (" with that key. Copy it once more, on the page that just opened."
+                                             if "did not connect within" in str(said) else f": {said}"))
+    if not added:
+        return 1
+    write_mod()
+    say("")
+    say(green("✓ ") + f"Claude works in {' and '.join(added)} now, in the sessions you start from now on.")
+    say(dim("  (One that's open already gets it when you leave it and come back: /exit, then claude -c.)"))
+    say(dim("  It works " + ("behind your own tabs" if IS_WIN else "in a window of its own")
+            + (", and asks which profile when you don't say." if len(have) > 1 else ".")
+            + " When the session ends, its tabs stay."))
+    say(dim("  Looking at pages needs no permission; clicking and typing go by the session's permission mode."))
+    return 0
 
 
 def open_url(url):
@@ -6652,25 +8640,28 @@ def cmd_shell_init(args):
 
 
 def cmd_doctor(args):
+    """What's fine, in few words, then what isn't, each with the command that settles it."""
     take_flags(args, {})
-    problems = 0
+    fine, todo = [], []
 
     def good(m):
-        say(green("✓ ") + m)
+        fine.append(m)
 
-    def bad(m):
-        nonlocal problems
-        problems += 1
-        say(red("✗ ") + m)
+    def bad(m, command=""):
+        todo.append(("✗", m, command))
 
-    def note(m):
-        say(yellow("! ") + m)
+    def note(m, command=""):
+        todo.append(("!", m, command))
+
+    def over(li, ti=None):
+        state = describe_signin(li, ti)
+        return f"sign-in {state}" if state.startswith("ended") else state
 
     b = None
     try:
         b = claude_bin()
         v = subprocess.run([b, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
-        good(f"Claude Code {v} ({tilde(b)})")
+        good(f"Claude Code {v.replace(' (Claude Code)', '')} ({tilde(b)})")
     except (CcaError, OSError, subprocess.TimeoutExpired) as e:
         bad(f"Claude Code: {e}")
     install_helpers()
@@ -6678,16 +8669,28 @@ def cmd_doctor(args):
     if own_settings().get("slash_commands"):
         tend_slash_commands(loads)
     if loads:
-        good("/accounts and /account-* load in this Claude Code (cca's mod, in sessions cca starts).")
+        good("/accounts and the /account commands load in it.")
     elif loads is False:
         bad(f"cca's mod for /accounts and /account-* doesn't load in this Claude Code ({why}). The command files in "
             f"{tilde(DEFAULT_DIR / 'commands')} do the work meanwhile, through Claude, once it's done with a turn.")
     elif b:
         note(f"Couldn't check cca's mod: {why}")
     if start_effort():
-        good(f"Sessions start at {start_effort()} effort (cca effort).")
+        good(f"Sessions start at {start_effort()} effort (`cca effort`).")
     if not asks_first():
-        good("Claude Code doesn't ask before a conversation goes on under another account (cca question).")
+        good("Claude Code doesn't ask before a conversation goes on under another account (`cca question`).")
+    c = chrome_setup()
+    if c:
+        there = browser_profiles()
+        lost = [n for n, p in c["profiles"].items() if p.get("folder") not in there]
+        if not os.path.isfile(c["server"]) or not (shutil.which("node") or os.path.isfile(c.get("node") or "")):
+            bad("Microsoft's browser server is gone, so Claude can't work in your own Chrome. Install it again:",
+                "npm install -g @playwright/cli@latest")
+        elif lost:
+            note(f"The Playwright Extension is gone from {', '.join(lost)}, so Claude can't work there. Add it again, or:",
+                 f"cca chrome --off {shlex.quote(lost[0])}")
+        else:
+            good(f"Claude works in your own Chrome: {', '.join(c['profiles'])} (`cca chrome --check` tries it).")
     for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
               "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_BASE_URL"):
         if os.environ.get(k):
@@ -6702,22 +8705,25 @@ def cmd_doctor(args):
             bad(f"{tilde(DEFAULT_DIR / 'settings.json')} sets env {k}, which every account inherits.")
     if CCA_HOME.exists() and CCA_HOME.stat().st_mode & 0o077:
         os.chmod(CCA_HOME, 0o700)
-        note(f"Tightened {tilde(CCA_HOME)} to owner-only.")
+        good(f"Tightened {tilde(CCA_HOME)} to owner-only.")
     rc = rc_file()
     if rc.exists() and "# cca: pick the Claude account by folder" in rc.read_text(encoding="utf-8"):
         good(f"Shell setup is on in {tilde(rc)}: plain `claude` by folder, `claude @name`, `cca use`.")
     else:
         note("Shell setup is off: plain `claude` ignores folder mappings, and `claude @name` and "
-             "`cca use` aren't there. Turn it on: cca setup-shell")
+             "`cca use` aren't there. Turn it on:", "cca setup-shell")
     if MENDED:
         good(f"Put back the sign-in link of {len(MENDED)} running session(s) that had lost it.")
     stray = [p for p in (CCA_HOME / "stray").glob("*") if p.is_dir()]
     if stray:
         note(f"{tilde(CCA_HOME / 'stray')} keeps what {len(stray)} session(s) saved after they had lost their sign-in link. "
              "Their conversations are back in your history; the rest is Claude Code's own and can go.")
-    li = login_info(Account(DEFAULT))
-    good(f"default: {li['email'] or '?'}, sign-in {describe_signin(li)}")
-    now, differ = time.time(), {}
+    li, mine = login_info(Account(DEFAULT)), shown(DEFAULT)
+    if standing(li, None):
+        good(f"{mine}, your default account: {li['email'] or '?'}, sign-in {describe_signin(li)}")
+    else:
+        note(f"{mine}, your default account: {over(li)}. Sign in with /login in a `claude` of its own:", f"claude @{mine}")
+    now, differ, both, token, bare, lasts = time.time(), {}, [], [], [], []
     for name in account_names():
         a = Account(name)
         with locked(a.dir / ".lock"):
@@ -6730,57 +8736,76 @@ def cmd_doctor(args):
             check_token(a)
         take_over(a)
         li, ti, meta = login_info(a), token_info(a), a.meta()
-        on, who = standing(li, ti), li["email"] or "?"
+        on, renew_it = standing(li, ti), f"cca login {name}"
+        ends = (ti or li)["expires"] if on == "token" or token_usable(ti) else li["expires"]
+        soon = on == "login" and li["expires"] and li["expires"] - now < WARN_LOGIN and not token_usable(ti)
+        if on and ends and not soon:
+            lasts.append((ends, name))
         if on == "token":
-            good(f"{name}: {who}, on its 1-year token until {short_date((ti or li)['expires'])}. "
-                 f"{TOKEN_LACKS} need a sign-in: cca login {name}")
+            token.append(name)
         elif not on:
-            bad(f"{name}: {describe_signin(li, ti)}. Sign in: cca login {name}")
-        elif li["expires"] and li["expires"] - now < WARN_LOGIN and not token_usable(ti):
-            note(f"{name}: sign-in ends {until(li['expires'])}, and no 1-year token follows it. Do both: "
-                 f"cca login {name}")
-        else:
-            good(f"{name}: {who}, sign-in {describe_signin(li)}")
+            bad(f"{name}: {over(li, ti)}. Sign in:", renew_it)
+        elif soon:
+            note(f"{name}: sign-in ends {until(li['expires'])}, and no 1-year token follows it. Do both:", renew_it)
         if someone_else(a):
-            bad(f"{name}: signed in as {someone_else(a)}, but it was set up for {meta.get('email')}. Fix: cca login {name}")
+            bad(f"{name}: signed in as {someone_else(a)}, but it was set up for {meta.get('email')}. Fix:", renew_it)
         default_email = login_info(Account(DEFAULT))["email"]
         if li["email"] and default_email and li["email"].lower() == default_email.lower():
-            bad(f"{name}: signed in as your default account ({li['email']}). Fix: cca login {name}")
+            bad(f"{name}: signed in as your default account ({li['email']}). Fix:", renew_it)
         if ti:
             mode = a.token_file.stat().st_mode & 0o777
             if mode != 0o600:
                 os.chmod(a.token_file, 0o600)
-                note(f"{name}: tightened the token file to owner-only (was {oct(mode)}).")
+                good(f"{name}: tightened the token file to owner-only (was {oct(mode)}).")
             if not token_live(ti):
-                bad(f"{name}: 1-year token ended {short_date(ti['expires'])}. New one: cca login {name}")
+                bad(f"{name}: 1-year token ended {short_date(ti['expires'])}. New one:", renew_it)
             elif ti["refused"]:
-                bad(f"{name}: Anthropic no longer takes its 1-year token (its owner may have revoked it). "
-                    f"New one: cca login {name}")
+                bad(f"{name}: Anthropic no longer takes its 1-year token (its owner may have revoked it). New one:", renew_it)
             elif ti["expires"] and ti["expires"] - now < WARN_TOKEN:
-                note(f"{name}: 1-year token ends {until(ti['expires'])}. New one: cca login {name}")
-            elif on != "token":
-                good(f"{name}: 1-year token {describe_token(ti)}" + ("" if ti.get("verified") else " (not checked)")
-                     + ", which takes over before the sign-in ends")
-        else:
-            note(f"{name}: no 1-year token, so it stops when the sign-in ends. Make one: cca token {name}")
+                note(f"{name}: 1-year token ends {until(ti['expires'])}. New one:", renew_it)
+            elif on == "login":
+                both.append(name + ("" if ti.get("verified") else " (token not checked)"))
+        elif on == "login" and not soon:
+            bare.append(name)
         own = account_settings_diff(a)
         if own:
             differ[name] = own
+    if both:
+        good(f"Signed in, and {'its' if len(both) == 1 else 'their'} 1-year token takes over after that: {', '.join(both)}")
+    if token:
+        good(f"On {'its' if len(token) == 1 else 'their'} 1-year token: {', '.join(token)}. {token_lacks()} need a sign-in "
+             f"(`cca login {token[0] if len(token) == 1 else '<name>'}`).")
+    if bare:
+        one = len(bare) == 1
+        note(f"{', '.join(bare)}: no 1-year token, so {'it stops' if one else 'they stop'} when the sign-in ends. Make one:",
+             f"cca token {bare[0] if one else '<name>'}")
+    if lasts:
+        good(f"The next account to need a sign-in is {min(lasts)[1]}, on {short_date(min(lasts)[0])}.")
     if differ:
         keys = sorted({k for own in differ.values() for k in own})
         one = len(differ) == 1
         good(f"{', '.join(differ)}: settings of {'its' if one else 'their'} own ({', '.join(keys)}). To drop "
-             f"{'them' if one else 'one account' + chr(39) + 's'}: cca reset-settings {next(iter(differ)) if one else '<name>'}")
+             f"{'them' if one else 'one account' + chr(39) + 's'}: `cca reset-settings {next(iter(differ)) if one else '<name>'}`")
     if saved_token_works() is False:
         note("This Claude Code doesn't take a 1-year token saved as a sign-in, so sessions get it in their environment. All "
              "goes on, but /account-switch reopens a session on one.")
     for r in load_config()["routes"]:
         if not Account(r["account"]).exists():
-            bad(f"{tilde(r['path'])} is mapped to '{r['account']}', which doesn't exist. Fix: cca unmap {shlex.quote(tilde(r['path']))}")
+            bad(f"{tilde(r['path'])} is mapped to '{r['account']}', which doesn't exist. Fix:",
+                f"cca unmap {shlex.quote(tilde(r['path']))}")
         elif not os.path.isdir(r["path"]):
-            note(f"{tilde(r['path'])} (mapped to '{r['account']}') no longer exists.")
+            note(f"{tilde(r['path'])} (mapped to '{r['account']}') no longer exists. Drop it:",
+                 f"cca unmap {shlex.quote(tilde(r['path']))}")
+    for m in fine:
+        say(green("✓ ") + fold(m, 2, 2))
+    if todo:
+        say("")
+    for mark, m, command in sorted(todo, key=lambda t: t[0] == "✗"):   # what matters most is the nearest to the prompt
+        whole = fold(f"{m} `{command}`" if command else m, 2, 2)
+        say((red if mark == "✗" else yellow)(mark + " ") + (whole.replace(f"`{command}`", bold(command)) if command else whole))
+    problems = sum(mark == "✗" for mark, _m, _c in todo)
     say("")
-    say(green("All good.") if not problems else red(f"{problems} problem(s) above."))
+    say(green("All good.") if not problems else red(f"{problems} problem{'s' if problems != 1 else ''}."))
     return 1 if problems else 0
 
 
@@ -6833,19 +8858,185 @@ def _fit(segments, width):
     return "".join(out)
 
 
+# ------------------------------------------------- how accounts are shown
+#
+# The same everywhere: a line per account, what's left of its limits as bars, the
+# account in use first, then the one with the most left. account_rows() has the
+# facts. The terminal draws them here, and inside Claude cca's mod does (MOD_TS),
+# which gets them from `cca slash complete`.
+
+BAR_MIN, BAR_MAX = 5, 16
+
+
+def time_left(ts, now=None):
+    """'42m', '1h 24m', '23h', '2d 5h': six characters at most, and none once it's over."""
+    m = math.ceil((ts - (time.time() if now is None else now)) / 60)
+    if m <= 0:
+        return ""
+    h, m = divmod(m, 60)
+    if h < 10:
+        return " ".join(x for x in (f"{h}h" if h else "", f"{m}m" if m else "") if x)
+    d, h = divmod(h, 24)
+    return f"{h}h" if not d else f"{d}d {h}h" if h else f"{d}d"
+
+
+def account_facts(acct, li, ti, u, folders, runs):
+    """What the bars don't say, the most asked for first."""
+    on, org, facts = standing(li, ti), li["org"] or "", [li["email"] or "no sign-in yet"]
+    if org and not org.endswith("'s Organization") and org.lower() != acct.name.lower():   # (Anthropic's name for one's own)
+        facts.append(org)
+    if li["plan"]:
+        facts.append(str(li["plan"]).capitalize())
+    year = f"on its 1-year token until {short_date(ti['expires'])}" if ti and ti["expires"] else "on its 1-year token"
+    if on == "token":
+        facts.append(year if ti else f"on its 1-year token until {short_date(li['expires'])}" if li["expires"] else year)
+        facts.append(("Connectors" if chrome_setup() else "Chrome and connectors") + " need a sign-in")
+    elif on == "login":
+        text = f"signed in until {short_date(li['expires'])}" if li["expires"] else "signed in"
+        if token_usable(ti):
+            text += ", 1-year token" + (f" until {short_date(ti['expires'])}" if ti["expires"] else " after that")
+        elif ti:
+            text += ("; Anthropic no longer takes its 1-year token" if token_live(ti) and ti["refused"] else
+                     f"; its 1-year token ended {short_date(ti['expires'])}")
+        elif not acct.is_default:
+            text += ", no 1-year token"
+        facts.append(text)
+    elif li["expires"] and li["expires"] <= time.time():
+        facts.append(f"its sign-in ended {short_date(li['expires'])}")
+    if folders:
+        facts.append("used in " + ", ".join(folders))
+    if runs:
+        facts.append(f"{runs} session{'s' if runs != 1 else ''} running")
+    error = (u or {}).get("error") or live_usage(acct).get("error")
+    if u and u.get("updated") and (error or time.time() - u["updated"] > 15 * 60):
+        facts.append(f"limits as of {ago(u['updated'])}" + (f", couldn't check now: {error}" if error and on else ""))
+    elif not u and error and on:   # (where it needs a sign-in, its line says so)
+        facts.append(f"couldn't check its limits: {error}")
+    return facts
+
+
+def account_rows(here=None, names=None):
+    """The facts, a dict per account. `here`, the account in use there, comes first, and those that need a sign-in last."""
+    cfg, counts, rows, now = load_config(), count_sessions(), [], time.time()
+    everywhere = any(r["path"] == "/" for r in cfg["routes"])
+    for n in [DEFAULT] + account_names() if names is None else names:
+        a = Account(n)
+        li, ti, u = login_info(a), token_info(a), plan_usage(a)
+        on, runs = standing(li, ti), counts.get(str(a.claude), 0)
+        folders = [("every folder without a mapping" if r["path"] == "/" else tilde(r["path"]))
+                   for r in cfg["routes"] if r["account"] == n]
+        if n == DEFAULT and not everywhere:
+            folders.append("every other folder" if folders or cfg["routes"] else "every folder")
+        r = {"name": shown(n), "here": n == here, "facts": account_facts(a, li, ti, u, folders, runs), "left": usage_rank(u)}
+        r.update({k: u[k] for k, _short, _long in WINDOWS if u and u.get(k)})
+        ends = (ti or li)["expires"] if on == "token" else li["expires"] if not token_usable(ti) else None
+        if not on:
+            r["needs"] = account_state(a)[0]
+        elif ends and ends - now < (WARN_TOKEN if on == "token" else WARN_LOGIN):
+            r["warn"] = f"{'token' if on == 'token' else 'sign-in'} ends in {_left(ends)[:-5]}"
+        elif u and u.get("updated") and now - u["updated"] > 15 * 60:
+            r["note"] = f"seen {ago(u['updated'])}"
+        elif runs:
+            r["note"] = f"{runs} session{'s' if runs != 1 else ''}"
+        rows.append(r)
+    return sorted(rows, key=lambda r: (not r["here"], "needs" in r, -r["left"], r["name"]))
+
+
+def row_note(r, here):
+    """The words at the end of a line, and their colour."""
+    return (r["warn"], "33") if r.get("warn") else (here, ACCENT) if r["here"] else (r.get("note", ""), "2")
+
+
+def row_columns(rows, width, lead, here):
+    """(name, bar, reset, note): how wide each part of a line is in `width` columns. Without the room for all of
+    it the notes go first, then the reset times, then the bars."""
+    name, notes = max(len(r["name"]) for r in rows), max(len(row_note(r, here)[0]) for r in rows)
+    for reset, note in ((6, notes), (6, 0), (0, 0)):
+        bar = (width - lead - name - 2 - 2 * (5 + (reset and reset + 2) + 3) - note) // 2
+        if bar >= BAR_MIN:
+            return name, min(bar, BAR_MAX), reset, note
+    return name, 0, 0, 0
+
+
+def bar_segments(left, size):
+    lit = min(size, max(1 if left > 0 else 0, round(left / 100 * size)))
+    return [("━" * lit, usage_color(left)), ("─" * (size - lit), "90")]
+
+
+def row_heading(columns, lead):
+    name, bar, reset, _note = columns
+    long = bar + 5 > len("5 hours left")
+    return [(" " * (lead + name + 2), "")] + [
+        (text.ljust(bar + 5) + ("  " + "resets" if reset else "") + "   ", "2")
+        for text in (("5 hours left", "week left") if long else ("5h".rjust(bar + 5), "week".rjust(bar + 5)))]
+
+
+def row_segments(r, columns, lead, here, on=False):
+    """One account's line for _fit(): `lead` is what stands before its name, `on` whether the cursor is there."""
+    name, bar, reset, note = columns
+    segs = lead + [(r["name"].ljust(name), "1" if on or r["here"] else ""), ("  ", "")]
+    if r.get("needs"):
+        return segs + [(r["needs"], "31")]
+    seen = [r[k]["left"] for k, _s, _l in WINDOWS if r.get(k)]
+    if not seen:
+        return segs + [("limits not seen yet", "2")]
+    for key, _short, _long in WINDOWS:
+        w = r.get(key)
+        if w:
+            segs += bar_segments(w["left"], bar) + [(f"{w['left']}%".rjust(5), "1" if w["left"] == min(seen) else "2")]
+        else:
+            segs.append(("no limit".rjust(bar + 5) if bar else "—".rjust(5), "2"))
+        if reset:
+            back = time_left(w["resets"]) if w and w["resets"] else ""
+            segs.append(("  " + back.ljust(reset), "" if w and w["left"] < 20 else "2"))
+        segs.append(("   ", ""))
+    return segs + ([row_note(r, here)] if note else [])
+
+
+def fact_lines(facts, width):
+    """The facts, as many to a line as fit."""
+    lines = []
+    for f in facts:
+        if lines and len(lines[-1]) + 3 + len(f) <= width:
+            lines[-1] += " · " + f
+        else:
+            lines.append(f)
+    return lines
+
+
+def show_rows(rows, width, here, facts=True):
+    """The accounts as `cca ls` and `cca usage` print them, a list of lines."""
+    lead, w = 3, width - 1
+    columns = row_columns(rows, w, lead, here)
+    out = [_fit(row_heading(columns, lead), w).rstrip()]
+    for r in rows:
+        if facts and len(out) > 1:
+            out.append("")
+        out.append(_fit(row_segments(r, columns, [("◆  " if r["here"] else "   ", ACCENT)], here), w).rstrip())
+        if facts:
+            pad = " " * (lead + columns[0] + 2)
+            out += [_fit([(pad + line, "2")], w) for line in fact_lines(r["facts"], w - len(pad))]
+    return out
+
+
 class Picker:
     """Choose an account with the arrow keys. Draws a few lines on stderr,
     reads keys from stdin, and gives the terminal back before anything runs."""
 
-    def __init__(self, mode, current, origin=None, idle=0):
-        # "start" (then run Claude), "use" (this terminal), or "carry" (where a
-        # conversation from `origin` carries on, after /account-switch). With
-        # `idle`, that many seconds without a key gives up, as q does.
-        self.mode, self.origin, self.idle, self.timed_out = mode, origin, idle, False
-        self.names = [DEFAULT] + account_names()
-        self.sel = self.names.index(current) if current in self.names else 0
-        self.msg, self.ask, self.drawn, self.cols = None, None, 0, 0
+    CHATS = {"continue": "continue last chat", "resume": "resume a chat"}
+
+    def __init__(self, mode, current, origin=None, idle=0, chat=None):
+        # "start" (then run Claude, with -c or -r already said: `chat`), "use"
+        # (this terminal), or "carry" (where a conversation from `origin` carries
+        # on, after /account-switch). With `idle`, that many seconds without a
+        # key gives up, as q does.
+        self.mode, self.origin, self.idle, self.chat, self.timed_out = mode, origin, idle, chat, False
+        self.rows, self.msg, self.ask, self.drawn, self.cols = {}, None, None, 0, 0
         self.load()
+        self.sel = self.names.index(current) if current in self.names else 0
+        if mode == "carry":   # (staying where it was needs no choosing)
+            self.sel = next((i for i, n in enumerate(self.names)
+                             if not self.rows[n]["here"] and "needs" not in self.rows[n]), self.sel)
         start_usage_check(self.names)
         self.seen = self.usage_mark()
 
@@ -6864,8 +9055,7 @@ class Picker:
         if mark == self.seen:
             return False
         self.seen = mark
-        for n in self.names:
-            self.info[n]["usage"] = plan_usage(Account(n))
+        self.load()
         return True
 
     def load(self):
@@ -6874,20 +9064,12 @@ class Picker:
             self.choice = resolve([])
         except CcaError:
             self.choice = None
-        cfg = load_config()
-        counts = count_sessions()
-        self.info = {}
-        for n in self.names:
-            a = Account(n)
-            li, ti = login_info(a), token_info(a)
-            state, color = account_state(a)
-            self.info[n] = {
-                "email": li["email"] or "", "org": li["org"] or "", "plan": li["plan"] or "",
-                "li": li, "ti": ti, "state": state, "color": color, "usage": plan_usage(a),
-                "running": counts.get(str(a.claude), 0),
-                "folders": [("every folder without a mapping" if r["path"] == "/" else tilde(r["path"]))
-                            for r in cfg["routes"] if r["account"] == n],
-            }
+        mine = self.origin if self.mode == "carry" else (
+            self.choice.name if self.choice and self.choice.kind == "account" else None)
+        rows = {canon(r["name"]): r for r in account_rows(mine)}
+        if not self.rows:   # a new order would move the account under the cursor, so it stays
+            self.names = list(rows)
+        self.rows = rows
 
     @staticmethod
     def width():
@@ -6897,68 +9079,30 @@ class Picker:
             return 80
 
     def lines(self, width):
-        w = width - 1
-        here = tilde(self.here) if self.here else "?"
-        title = {"use": "Choose the Claude account for this terminal",
-                 "carry": f"Carry the conversation on to which account? (it was on '{self.origin}'"
-                          + (f"; back there after {self.idle} s without a key)" if self.idle else ")")
-                 }.get(self.mode, f"Claude account for {here}")
-        out = [_fit([("  ", ""), (title, "1")], w), ""]
-        name_w = max(len(shown(n)) for n in self.names)
-        if self.mode == "carry":
-            mine, mark = self.origin, "   ← it was here"
-        else:
-            mine, mark = (self.choice.name if self.choice and self.choice.kind == "account" else None), "   ← here"
-        usage = {n: usage_segments(self.info[n]["usage"]) for n in self.names}
-        usage_w = max(sum(len(t) for t, _ in segs) for segs in usage.values())
-        state_w = max(len(i["state"]) + (len(f" · {i['running']} running") if i["running"] else 0)
-                      for i in self.info.values())
-        room = w - (7 + name_w + 2 + usage_w + 4 + state_w + (len(mark) if mine else 0))
-        mail_w = min(30, max([len(i["email"]) for i in self.info.values()] + [5]), max(room, 0))
-        if mail_w < 12:
-            mail_w = 0  # too narrow: the email shows in the details below instead
-        for i, n in enumerate(self.names):
-            info, on = self.info[n], i == self.sel
-            mail = info["email"] or "—"
-            mail = mail if len(mail) <= mail_w else mail[:mail_w - 1] + "…"
-            segs = [(" ❯ " if on else "   ", ACCENT if on else ""), (f"{i + 1} " if i < 9 else "  ", "2"),
-                    ("◆ ", ACCENT), (shown(n).ljust(name_w), "1" if on else ""), ("  ", "")]
-            segs += usage[n] + [(" " * (usage_w - sum(len(t) for t, _ in usage[n])) + "  ", "")]
-            if mail_w:
-                segs += [(mail.ljust(mail_w), "2"), ("  ", "")]
-            segs.append((info["state"], info["color"]))
-            if info["running"]:
-                segs.append((f" · {info['running']} running", "2"))
-            if n == mine:
-                segs.append((mark, ACCENT))
-            out.append(_fit(segs, w))
+        w, lead = width - 1, 4
+        does = {"continue": "Continue the last chat", "resume": "Resume a chat"}.get(self.chat, "Start Claude")
+        folder, room = tilde(self.here) if self.here else "?", max(8, w - 9 - len(does))
+        folder = folder if len(folder) <= room else "…" + folder[1 - room:]
+        title = {"use": "This terminal's account",
+                 "carry": "Carry the conversation on as" + (f"   (back to '{self.origin}' after {self.idle} s without a key)"
+                                                            if self.idle else "")
+                 }.get(self.mode, f"{does} in {folder} as")
+        here = "it was here" if self.mode == "carry" else "this folder"
+        rows = [self.rows[n] for n in self.names]
+        columns = row_columns(rows, w, lead, here)
+        out = [_fit([("  ", ""), (title, "1")], w), "", _fit(row_heading(columns, lead), w).rstrip()]
+        first = 0 if rows[0]["here"] else 1
+        for i, r in enumerate(rows):
+            on, k = i == self.sel, i + first
+            mark = ("◆ ", ACCENT) if r["here"] else (f"{k} " if k < 10 else "  ", "2")
+            out.append(_fit(row_segments(r, columns, [("❯ " if on else "  ", ACCENT), mark], here, on), w).rstrip())
+            if r["here"]:
+                out.append("")
         out.append("")
-        n = self.names[self.sel]
-        info = self.info[n]
-        who = " · ".join(x for x in (info["email"], info["org"], info["plan"]) if x) or "no sign-in yet"
-        li, ti = info["li"], info["ti"]
-        if li["signed_in"] and li["expires"]:
-            signin = (f"sign-in until {short_date(li['expires'])} ({_left(li['expires'])})"
-                      if li["expires"] > time.time() else f"sign-in ended {short_date(li['expires'])}")
-        else:
-            signin = "signed in" if li["signed_in"] else "not signed in"
-        if n == DEFAULT:
-            token = "your own ~/.claude"
-        elif standing(li, ti) == "token":
-            signin = f"on its 1-year token until {short_date((ti or li)['expires'])}"
-            token = "Claude in Chrome and connectors need a sign-in (l)"
-        elif ti:
-            token = ("Anthropic no longer takes its 1-year token" if token_live(ti) and ti["refused"] else
-                     f"1-year token until {short_date(ti['expires'])}, which takes over by itself" if token_usable(ti)
-                     else f"1-year token ended {short_date(ti['expires'])}")
-        else:
-            token = "no 1-year token"
-        where = ("plain `claude` uses it in " + ", ".join(info["folders"])) if info["folders"] else (
-            "plain `claude` uses it where no folder is mapped" if n == DEFAULT else "not mapped to a folder")
-        if self.mode != "carry" and n == mine and self.choice.why:
-            where += f" · here because: {self.choice.why}"
-        out += [_fit([("     ", ""), (who, "2")], w), _fit([("     ", ""), (usage_details(info["usage"], live_usage(Account(n)).get("error")), "2")], w),
-                _fit([("     ", ""), (f"{signin} · {token}", "2")], w), _fit([("     ", ""), (where, "2")], w), ""]
+        facts = {n: fact_lines(self.rows[n]["facts"], w - lead) for n in self.names}
+        mine = facts[self.names[self.sel]]   # as many lines for each, so nothing jumps
+        out += [_fit([(" " * lead, ""), (text, "2")], w) for text in mine + [""] * (max(map(len, facts.values())) - len(mine))]
+        out.append("")
         if self.ask:
             out.append(_fit([("  ", ""), (self.ask[0], "33")], w))
         elif self.msg:
@@ -6968,7 +9112,8 @@ class Picker:
         elif self.mode == "carry":
             keys = [("enter", "carry on there"), ("l", "sign in"), ("q", f"back to '{self.origin}'")]
         else:
-            keys = [("enter", "start"), ("c", "continue last chat"), ("r", "resume a chat"),
+            keys = [("enter", self.CHATS.get(self.chat, "start")),
+                    *([] if self.chat else [(k[0], k) for k in self.CHATS.values()]),
                     ("m", "always here"), ("l", "sign in"), ("q", "quit")]
         line, used = [("  ", "")], 2
         for k, label in keys:  # as many lines as the width needs
@@ -7060,8 +9205,9 @@ class Picker:
             self.sel = 0
         elif key == "end":
             self.sel = len(self.names) - 1
-        elif key and key.isdigit() and 1 <= int(key) <= min(9, len(self.names)):
-            self.sel = int(key) - 1
+        elif key and key.isdigit() and 1 <= int(key) <= 9:
+            first = 0 if self.rows[self.names[0]]["here"] else 1
+            self.sel = min(int(key) - first, len(self.names) - 1)
         elif key in ("esc", "q", "quit"):
             return (None, None)
         elif key == "enter":
@@ -7156,8 +9302,10 @@ def cmd_pick(args, mode="start"):
         current = resolve([]).name
     except CcaError:
         current = None
+    chat = next((c for a in extra for c, said in (("continue", ("-c", "--continue")), ("resume", ("-r", "--resume")))
+                 if a.split("=")[0] in said), None)
     while True:
-        name, action = Picker(mode, current).run()
+        name, action = Picker(mode, current, chat=chat).run()
         if not name:
             return 130
         current = name
@@ -7169,62 +9317,72 @@ def cmd_pick(args, mode="start"):
         if action == "use":
             print(name)
             return 0
-        lead = {"continue": ["--continue"], "resume": ["--resume"]}.get(action, [])
-        if any(a in ("-c", "--continue", "-r", "--resume") or a.startswith("--resume=") for a in extra):
-            lead = []   # `cca -r` has said it already
-        launch(Account(name), lead + extra)
+        launch(Account(name), ([f"--{action}"] if action in Picker.CHATS and not chat else []) + extra)
 
 
 HELP = """cca: use several Claude accounts with Claude Code, side by side.
 
 Switch
-  cca [options]               pick an account with the arrow keys, start Claude here
-                              (cca -r: then choose a conversation, cca -c: the last one)
-  claude @acme [options]      Claude as acme, this once (claude @acme -c continues)
-  claude @                    pick an account, then start Claude
-  cca use acme                this terminal uses acme for plain `claude`
-  cca use                     pick the account for this terminal
-  cca use --off               this terminal follows folder mappings again
-  cca map acme [folder]       plain `claude` in that folder always uses acme
-  cca unmap [folder]          remove a folder mapping
-  cca global acme             acme in every folder without a mapping (--off: undo)
-  cca which [folder]          which account plain `claude` uses there, and why
-
-Every session
-  cca effort max              start each one at this effort level (--off: Claude Code's own)
-  cca question --off          Claude Code stops asking before a conversation goes on under
-                              another account, so a switch just carries on (--on: undo)
+  cca [options]           pick an account with the arrow keys, start Claude here
+                          (cca -r: then choose a conversation, cca -c: the last)
+  claude @acme [options]  Claude as acme, this once (claude @acme -c continues)
+  claude @                pick an account, then start Claude
+  cca use acme            this terminal uses acme for plain `claude`
+  cca use                 pick the account for this terminal
+  cca use --off           this terminal follows folder mappings again
+  cca map acme [folder]   plain `claude` in that folder always uses acme
+  cca unmap [folder]      remove a folder mapping
+  cca global acme         acme in every folder without a mapping (--off: undo)
+  cca which [folder]      which account plain `claude` uses there, and why
 
 Inside Claude (they run on this computer, so they work at a limit too)
-  /account-switch [name]      move this session to another account, without restarting it,
-                              also while Claude is working
-  /accounts                   every account, and how much limit each has left
-  /account-map [name|--off]   always use an account in this project
-  /account-global [name|--off]  the account for every project without a mapping
-  /account-use [name|--off]   this terminal's account once this session ends
-  /account-login [name]       renew the sign-in and the 1-year token, then carry on
-  /account-add <name> [email] add an account, then carry on
-  /account-rename <name> <new>  rename an account
-  ! cca switch <name>         the same switch, if a client's policy hides those
-                              (Claude runs `cca switch <name> --yes` to switch on its own;
-                              where the session has to reopen instead, what would ask anyone
-                              is refused before it closes, and --then "<message>" is the
-                              reopened session's first message)
+  /account-switch [name]  go on as another account, without restarting, also
+                          while Claude is working. Alone it shows every account
+                          with what's left of its limits, as /accounts does.
+  /account-map [name]     always use an account in this project
+  /account-global [name]  the account for every project without a mapping
+  /account-use [name]     this terminal's account once this session ends
+                          (--off instead of a name undoes any of these three)
+  /account-login [name]   renew the sign-in and the 1-year token, then carry on
+  /account-add <name> [email]
+                          add an account, then carry on
+  /account-rename <name> <new>
+                          rename an account
+  ! cca switch <name>     the same switch, if a client's policy hides those
+                          (Claude runs `cca switch <name> --yes` to switch on
+                          its own. Where the session has to reopen instead,
+                          what would ask anyone is refused before it closes,
+                          and --then "<message>" is its first message then.)
+
+  At a limit, 1 goes on with the account that has the most left. When the
+  connection drops, Claude carries on by itself once it's back.
+
+Every session
+  cca effort max          start each one at this effort level (--off: undo)
+  cca question --off      Claude Code stops asking before a conversation goes on
+                          under another account (--on: it asks again)
+  cca chrome              Claude works in your own Chrome, on every account: set
+                          it up, or see it (--check: try it, --off: undo)
 
 Accounts
-  cca add <name> --email E    add an account: sign in once, then a 1-year token
-  cca ls                      accounts, limits left, when sign-ins and tokens end
-  cca usage [--json]          just the limits left, checked live (--json for desktop widgets)
-  cca login <name>            renew the sign-in and the 1-year token with one code, in that
-                              account's own browser (--no-token: only the sign-in)
-  cca token <name> [--paste]  make a new 1-year token
-  cca browser <name> [url]    open claude.ai in that account's own browser
-  cca <name> [options]        start Claude as that account (cca acme -c)
-  cca doctor                  check every account and repair what it can
-  cca reset-settings <name>   drop settings an account changed for itself
-  cca rename <name> <new>     rename an account (default too: only its name changes)
-  cca rm <name>               delete an account from this computer
-  cca setup-shell [--remove]  turn on plain `claude` by folder, @name, cca use
+  cca add <name> --email E
+                          add an account: sign in once, then a 1-year token
+  cca ls                  accounts, limits left, when sign-ins and tokens end
+  cca usage [--json]      the limits left, checked live (--json: for widgets)
+  cca login <name>        renew the sign-in and the 1-year token with one code,
+                          in that account's own browser (--no-token: only the
+                          sign-in)
+  cca token <name>        make a new 1-year token (--paste: one you have)
+  cca browser <name> [url]
+                          open claude.ai in that account's own browser
+  cca <name> [options]    start Claude as that account (cca acme -c)
+  cca doctor              check every account and repair what it can
+  cca reset-settings <name>
+                          drop settings an account changed for itself
+  cca rename <name> <new> rename an account (default too: just its name)
+  cca rm <name>           delete an account from this computer
+  cca setup-shell         turn on plain `claude` by folder, @name and cca use
+                          (--remove: off again)
 
 Plain `claude` uses, in order: @name, this terminal's `cca use`, the folder's
 mapping, the global account (cca global), then your default account
@@ -7234,14 +9392,14 @@ account. `command claude` always skips cca.
 History, /resume and memory are shared, so /account-switch (or `claude @other
 -c` from a terminal) carries a conversation on to another account. On Linux the
 session goes on as the other account without restarting, in the middle of work
-too; elsewhere, and for your default account, it closes and reopens there. Claude
-Code asks, twice, before the conversation moves: choose "Copy to <account> and
-continue", then "Continue", or turn that off with `cca question --off`.
-CCA_SEATS=0 makes every switch reopen the session.
+too; elsewhere, and for your default account, it closes and reopens there.
+Claude Code asks, twice, before the conversation moves: choose "Copy to
+<account> and continue", then "Continue", or turn that off with `cca question
+--off`. CCA_SEATS=0 makes every switch reopen the session.
 
 A sign-in lasts about a month, and renewing it takes a code from the account's
-owner. The 1-year token doesn't: cca moves an account to it a few days before its
-sign-in ends, in open sessions too, so nobody is asked for a code until the
+owner. The 1-year token doesn't: cca moves an account to it a few days before
+its sign-in ends, in open sessions too, so nobody is asked for a code until the
 year is over. On the token, Claude in Chrome, claude.ai connectors, artifacts
 and Remote Control are off. Whenever you have a code, `cca login <name>` renews
 both: everything is back for a month, and the year starts again.
@@ -7276,7 +9434,7 @@ def main(argv):
         "browser": cmd_browser, "doctor": cmd_doctor, "rm": cmd_rm, "remove": cmd_rm,
         "reset-settings": cmd_reset_settings, "setup-shell": cmd_setup_shell, "shell-init": cmd_shell_init,
         "slash": cmd_slash, "carry-on": cmd_carry_on, "usage": cmd_usage, "keep": cmd_keep,
-        "effort": cmd_effort, "question": cmd_question,
+        "effort": cmd_effort, "question": cmd_question, "chrome": cmd_chrome,
     }
     if cmd in table:
         return table[cmd](rest) or 0

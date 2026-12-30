@@ -208,6 +208,11 @@ class Term:
         os.write(self.fd, b"\r")
         return mark
 
+    def escape(self):
+        time.sleep(0.8)
+        os.write(self.fd, b"\x1b")
+        self.settle(quiet=1.0, cap=10)
+
     def close(self):
         try:
             os.kill(self.pid, signal.SIGKILL)
@@ -412,6 +417,14 @@ def commands(door):
         r = subprocess.run([CLAUDE, "plugin", "validate", str(home / ".claude-accounts/mod")], env=ENV,
                            capture_output=True, text=True, timeout=120)
         check("claude plugin validate passes cca's mod", r.returncode == 0, (r.stdout + r.stderr)[-400:])
+        # what the mod promises, one test each (tests/mod.test.ts)
+        trial = S / "modtest"
+        shutil.copytree(home / ".claude-accounts/mod", trial)
+        shutil.copy(Path(__file__).resolve().parent / "mod.test.ts", trial / "hooks")
+        r = subprocess.run([CLAUDE, "plugin", "test", str(trial)], env=ENV, capture_output=True, text=True, timeout=180)
+        passed = re.search(r"(\d+) pass\b", r.stdout + r.stderr)
+        check(f"claude plugin test passes cca's mod ({passed[1] if passed else 0} tests)", r.returncode == 0 and passed
+              and int(passed[1]) >= 15, (r.stdout + r.stderr)[-1500:])
     nomod = binp / "claude-nomod"
     nomod.write_text("#!/bin/sh\nunset CLAUDE_CODE_PLUGIN_DIRS\n[ \"$1 $2\" = 'plugin validate' ] && exit 1\n"
                      f"exec {CLAUDE} \"$@\"\n")
@@ -435,9 +448,10 @@ def commands(door):
     try:
         t.settle(quiet=2.0, cap=40)
         if door == "the mod":
-            m = t.expect(r"This\s*conversation:\s*default", since=t.type("/accounts"), timeout=30)
-            check("/accounts answers on this computer (mod)", m, t.text()[-600:])
-            t.settle(quiet=1.0, cap=10)
+            # (the panel: this conversation's account first, with its mark)
+            m = t.expect(r"◆\s*default\s+not\s*signed\s*in", since=t.type("/accounts"), timeout=30)
+            check("/accounts shows the accounts, on this computer (mod)", m, t.text()[-600:])
+            t.escape()
             # a command file of cca's that comes and goes takes the mod's command with it: it's offered again
             files.mkdir(exist_ok=True)
             old = files / "accounts.md"
@@ -446,9 +460,9 @@ def commands(door):
             time.sleep(4)
             old.unlink()
             time.sleep(4)
-            m = t.expect(r"This\s*conversation:\s*default", since=t.type("/accounts"), timeout=30)
+            m = t.expect(r"◆\s*default\s+not\s*signed\s*in", since=t.type("/accounts"), timeout=30)
             check("/accounts still answers after a command file came and went", m, t.text()[-600:])
-            t.settle(quiet=1.0, cap=10)
+            t.escape()
         # (the footer after it: Claude is done, not just showing its notice about the key at the start)
         mark = t.type("hello from the smoke test")
         m = t.expect(r"(Invalid\s*API\s*key|API\s*Error)[\s\S]*?\?\s*for\s*shortcuts", since=mark)
@@ -463,15 +477,14 @@ def commands(door):
         check(f"no trust question on b: the folder's trust came along ({door})",
               m and not re.search(r"trust", after, re.I), after[-600:])
         if door == "the mod":
-            m = t.expect(r"This\s*conversation:\s*b", since=t.type("/accounts"), timeout=30)
+            m = t.expect(r"◆\s*b\s+limits", since=t.type("/accounts"), timeout=30)
             check("/accounts sees the conversation on b", m, t.text(mark)[-600:])
-            t.settle(quiet=1.0, cap=10)
+            t.escape()
             mark = t.type("/account-switch")
-            m = t.expect(r"Carry\s*it\s*on\s*to\s*which\s*account", since=mark, timeout=30)
-            check("/account-switch with no name asks which account", m, t.text(mark)[-600:])
+            m = t.expect(r"1:\s*default\s+not\s*signed\s*in", since=mark, timeout=30)
+            check("/account-switch with no name shows them too, a digit for each other one", m, t.text(mark)[-600:])
             time.sleep(1.2)
-            n = re.findall(r"(\d)\.\s*default", t.text(mark))
-            os.write(t.fd, (n[-1] if n else "1").encode())
+            os.write(t.fd, b"1")
             m = t.expect(r"Carrying\s*the\s*conversation\s*on\s*to\s*'default'", since=mark)
             check("picking default carries it back", m, t.text(mark)[-600:])
             t.settle(quiet=3.0, cap=40)

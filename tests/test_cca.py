@@ -32,6 +32,7 @@ import termios
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -687,7 +688,7 @@ class CliTests(unittest.TestCase):
         s = json.loads(acc.read_text())
         self.assertEqual((s["model"], s["theme"], s["newKey"]), ("sonnet", "light", 1))
         r = sb.run("doctor")
-        self.assertIn("acme: settings of its own (model). To drop them: cca reset-settings acme", r.stderr)
+        self.assertIn("acme: settings of its own (model). To drop them: `cca reset-settings acme`", r.stderr)
         r = sb.run("reset-settings", "acme")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(acc.read_text())["model"], "opus")
@@ -1242,7 +1243,7 @@ claude --three
         self.assertEqual((s["env"]["CCA_ACCOUNT"], s["args"]), ("globex", ["--continue", "--model", "x"]))
 
     def test_picker_resume_picks_an_older_chat(self):
-        code, out = self.pick([("quit", "2"), ("quit", "r")])
+        code, out = self.pick([("quit", "1"), ("quit", "r")])
         self.assertEqual(code, 0, out)
         s = self.sb.records("session")[-1]
         self.assertEqual((s["env"]["CCA_ACCOUNT"], s["args"]), ("acme", ["--resume"]))
@@ -1251,17 +1252,22 @@ claude --three
         # `cca -r`: which account, then Claude's own list of conversations
         for args, key, starts in (("-r",), "\r", ["-r"]), (("-r",), "r", ["-r"]), (("-c",), "\r", ["-c"]), (
                 ("--model", "x"), "c", ["--continue", "--model", "x"]), (("--", "--resume=abc"), "\r", ["--resume=abc"]):
-            code, out = self.pick([("quit", "2"), ("quit", key)], *args)
+            code, out = self.pick([("quit", "1"), ("quit", key)], *args)
             self.assertEqual(code, 0, out)
             s = self.sb.records("session")[-1]
             self.assertEqual((s["env"]["CCA_ACCOUNT"], s["args"]), ("acme", starts))
+            shown = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out)   # and it says what Enter does then
+            title, enter = {"-r": ("Resume a chat in", "resume a chat   m"), "-c": ("Continue the last chat in", "continue last chat   m"),
+                            "--resume=abc": ("Resume a chat in", "resume a chat   m")}.get(args[-1], ("Start Claude in", "start   c"))
+            self.assertIn(f"{title} ", shown)
+            self.assertIn(f"enter {enter}", shown)
         r = self.sb.run("-r")   # nobody there to choose: it says how to name the account instead
         self.assertIn("Choosing an account needs a terminal. Start one directly: cca <name>", r.stderr)
         self.assertNotIn("Did you mean", r.stderr)
 
     def test_picker_sign_in_then_back_to_the_list(self):
         logins = len(self.sb.records("login"))
-        code, out = self.pick([("quit", "2"), ("quit", "l"), ("Make a 1-year token now?", "n\n"),
+        code, out = self.pick([("quit", "1"), ("quit", "l"), ("Make a 1-year token now?", "n\n"),
                                ("quit", "q")])
         self.assertEqual(code, 130, out)
         self.assertEqual(len(self.sb.records("login")), logins + 1)
@@ -1270,7 +1276,7 @@ claude --three
         self.assertEqual(self.sb.records("session"), [])
 
     def test_picker_l_on_your_default_account_explains(self):
-        code, out = self.pick([("quit", "1"), ("quit", "l"), ("/login", "q")])
+        code, out = self.pick([("quit", "l"), ("/login", "q")])   # (the cursor starts on it)
         self.assertEqual(code, 130, out)
 
     def test_picker_remembers_the_folder(self):
@@ -1940,13 +1946,31 @@ class TakeoverTests(unittest.TestCase):
         row = next(l for l in self.run_("ls", CCA_OFFLINE="1").stdout.splitlines() if " acme " in l)
         self.assertIn("on its 1-year token", row)
         r = self.run_("doctor", CCA_OFFLINE="1")
-        self.assertIn("✓ acme: ops@acme.test, on its 1-year token until", r.stderr)
+        self.assertIn("✓ On its 1-year token: acme.", r.stderr)
+        self.assertRegex(r.stderr, r"The next account to need a sign-in is acme, on \w+ \d+ \d{4}")
         self.assertIn("All good.", r.stderr)
+        # with `cca chrome`, Claude works in Chrome on a token too
+        self.assertIn("Claude in Chrome, ", r.stderr)
+        facts = lambda: next(r["facts"] for r in json.loads(self.run_("slash", "complete", CCA_OFFLINE="1").stdout)["rows"]
+                             if r["name"] == "acme")
+        self.assertIn("Chrome and connectors need a sign-in", facts())
+        (self.sb.cca_home / "chrome.json").write_text(json.dumps({"server": "/x/cli.js", "node": "/x/node", "profiles": {
+            "me": {"folder": "Default", "address": "extension://chrome/Default", "key": "k"}}}))
+        self.assertNotIn("Claude in Chrome", self.run_("doctor", CCA_OFFLINE="1").stderr)
+        self.assertIn("Connectors need a sign-in", facts())
         m = load_module()
         m.CCA_HOME = self.sb.cca_home
         self.assertEqual(m.account_state(m.Account("acme")), ("1-year token · 300 days left", "32"))
-        li, ti = m.login_info(m.Account("acme")), m.token_info(m.Account("acme"))
-        self.assertEqual(m.md_signin(li, ti), "🟢 on its 1-year token")
+        row = next(r for r in m.account_rows() if r["name"] == "acme")
+        self.assertTrue(any(f.startswith("on its 1-year token until") for f in row["facts"]), row)
+        self.assertNotIn("needs", row)
+        # old figures: why, except where it needs a sign-in, which its line says already
+        acct, u = m.Account("acme"), {"updated": time.time() - 7200, "error": "no answer (cca login acme)"}
+        li, ti = m.login_info(acct), m.token_info(acct)
+        self.assertIn("limits as of 2 h ago, couldn't check now: no answer (cca login acme)",
+                      m.account_facts(acct, li, ti, u, [], 0))
+        li = {**li, "token": False, "expires": time.time() - 86400}
+        self.assertIn("limits as of 2 h ago", m.account_facts(acct, li, None, u, [], 0))
 
     # --- its limits: a token can't ask for them, so they come with the answer to one word
 
@@ -2451,7 +2475,7 @@ class CarryOnTests(unittest.TestCase):
                              FAKE_RUN="cca slash account-switch")
         names = [x[:2] for x in self.sessions()]
         self.assertEqual(names[1], ("globex", ["--resume", self.sessions()[0][2], self.moved()]), out)
-        self.assertIn("Carry the conversation on to which account?", out)
+        self.assertIn("Carry the conversation on as", out)
 
     def test_picker_quit_goes_back_to_the_same_conversation(self):
         code, out = self.zsh("claude @acme", steps=[("back to 'acme'", "q")], FAKE_RUN="cca slash account-switch")
@@ -2462,7 +2486,7 @@ class CarryOnTests(unittest.TestCase):
     def test_nobody_at_the_picker_goes_back_and_says_why(self):
         # `cca switch` with no account, run by Claude: the list gives up after CARRY_WAIT
         code, out = self.zsh("claude @acme", steps=[], FAKE_RUN="cca switch", CCA_CARRY_WAIT="1")
-        self.assertIn("back there after 1 s without a key", out)
+        self.assertIn("back to 'acme' after 1 s without a key", out)
         self.came_back("nobody chose an account in the terminal within 1 s")
 
     def test_an_account_that_cant_start_sends_it_back(self):
@@ -2699,6 +2723,63 @@ class CarryOnTests(unittest.TestCase):
         self.assertNotIn("EXPORTED", out)
         self.assertEqual([x[0] for x in self.sessions()], ["acme", "globex"])
 
+    def test_no_screen_is_wider_than_the_window(self):
+        # eleven accounts with long names and addresses, every kind of state among them
+        m, now = load_module(), time.time()
+        both = {"five_hour": {"left": 100, "resets": now + 17900}, "seven_day": {"left": 7, "resets": now + 6.9 * 86400}}
+        rows = [{"name": f"client-number-{i}", "here": not i, "left": 7, "facts": [f"someone.with.a.long.name{i}@a-long-company-name.example",
+                 "A Company With A Long Name", "Max", "signed in until Jan 23 2027, 1-year token until Nov 15 2027",
+                 "used in ~/Documents/Projects/a-long-folder-name/and-one-in-it"], **(both if i % 4 else {}),
+                 **({"needs": "sign-in ended"} if i == 8 else {"warn": "sign-in ends in 2 days"} if i == 5 else {"note": "12 sessions"})}
+                for i in range(11)]
+        for width in 60, 80, 101, 108, 200:
+            lines = [re.sub(r"\x1b\[[0-9;]*m", "", l) for l in m.show_rows(rows, width, "this folder")]
+            self.assertLessEqual(max(map(len, lines)), width, width)
+            shown = [l for l in lines if "client-number-" in l]
+            self.assertEqual(len(shown), 11, width)
+            for r, line in zip(rows, shown):   # what decides is never cut off
+                self.assertIn(r["needs"] if "needs" in r else "7%" if "seven_day" in r else "limits not seen yet", line, width)
+            picker = m.Picker.__new__(m.Picker)
+            picker.mode, picker.origin, picker.idle, picker.msg, picker.ask = "start", None, 0, None, None
+            picker.here, picker.sel, picker.names, picker.rows = "/a/long/path" * 9, 4, [r["name"] for r in rows], {r["name"]: r for r in rows}
+            for picker.chat in None, "continue", "resume":
+                lines = [re.sub(r"\x1b\[[0-9;]*m", "", l) for l in picker.lines(width)]
+                self.assertLess(max(map(len, lines)), width, width)   # (a full line would wrap)
+                self.assertTrue(lines[0].endswith("a/long/path as"), lines[0])   # (the folder's end is what tells)
+        # a narrow window drops the notes first, then the reset times, then the bars, and never the figures
+        got = [m.row_columns(rows, w, 4, "this folder") for w in (200, 85, 62, 40)]
+        self.assertEqual([(bool(bar), bool(reset), bool(note)) for _name, bar, reset, note in got],
+                         [(True, True, True), (True, True, False), (True, False, False), (False, False, False)])
+        help_ = re.sub(r"\x1b\[[0-9;]*m", "", self.sb.run("help").stdout)
+        self.assertLessEqual(max(map(len, help_.splitlines())), 80)
+
+    def test_time_left_and_bars(self):
+        m = load_module()
+        self.assertEqual([m.time_left(1000 + s, 1000) for s in (-5, 0, 30, 2520, 3600, 5040, 35999, 36000, 86400, 180000, 604800)],
+                         ["", "", "1m", "42m", "1h", "1h 24m", "10h", "10h", "1d", "2d 2h", "7d"])
+        for left, lit in (0, 0), (1, 1), (4, 1), (50, 5), (94, 9), (100, 10):   # something left always shows
+            bar = m.bar_segments(left, 10)
+            self.assertEqual((bar[0][0], bar[1][0]), ("━" * lit, "─" * (10 - lit)), left)
+        self.assertEqual([m.bar_segments(x, 10)[0][1] for x in (50, 49, 20, 19)], ["32", "33", "33", "31"])
+
+    def test_doctor_puts_what_needs_you_last_with_its_command(self):
+        sb = self.sb
+        (sb.acct("globex") / "claude" / ".credentials.json").unlink()
+        r = sb.run("doctor")
+        self.assertEqual(r.returncode, 1)
+        said = [l for l in r.stderr.splitlines() if l]
+        marks = [l[0] for l in said[:-1]]
+        self.assertEqual(marks, sorted(marks, key="✓!✗".index), r.stderr)
+        self.assertRegex(said[-2], r"^✗ globex: .* cca login globex$")
+        self.assertEqual(said[-1], "1 problem.")
+        self.assertIn("! acme: no 1-year token, so it stops when the sign-in ends. Make one: cca token acme", said)
+        # your default account isn't fine either once its sign-in is over
+        p = sb.default / ".credentials.json"
+        d = json.loads(p.read_text())
+        d["claudeAiOauth"].update(accessToken="", refreshToken="")
+        p.write_text(json.dumps(d))
+        self.assertRegex(sb.run("doctor").stderr, r"(?m)^! default, your default account: ")
+
     def test_usage_json_hands_desktop_widgets_every_account(self):
         sb = self.sb
         now = time.time()
@@ -2732,20 +2813,22 @@ class CarryOnTests(unittest.TestCase):
                "CLAUDE_PID": "1", "CLAUDE_CONFIG_DIR": str(sb.acct("acme") / "claude")}
         r = sb.run("slash", "accounts", **env)
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("**This conversation:** `acme`", r.stdout)
-        # a Markdown table (Claude draws it): one row per account, columns kept
-        rows = {c[2].strip("* "): c for c in (l.split("|") for l in r.stdout.splitlines() if l.startswith("|"))
-                if len(c) == 10}
-        self.assertEqual(set(rows) - {"Account", ":-:", "---"}, {"default", "acme", "globex"}, r.stdout)
-        self.assertEqual(rows["globex"][3].strip(), "🟢 5h **80%** · 🟡 week **30%**")
-        self.assertEqual((rows["acme"][1].strip(), rows["acme"][2].strip()), ("●", "**acme**"))
-        self.assertEqual(rows["globex"][1].strip(), "")
+        # a line for each, in a code block: this conversation's first, then the most left; the bars are true to scale
+        said = [l for l in r.stdout.splitlines() if l.strip()]
+        self.assertEqual((said[0], said[5]), ("```", "```"), r.stdout)
+        self.assertEqual([l[3:].split()[0] for l in said[2:5]], ["acme", "globex", "default"])
+        self.assertTrue(said[2].startswith("◆"), r.stdout)
+        week, five = said[3].split("%")[1], said[3].split("%")[0]
+        self.assertEqual([round(x.count("━") / (x.count("━") + x.count("─")), 1) for x in (five, week)], [0.8, 0.3])
         self.assertEqual(r.stderr, "")  # all on stdout, for the transcript
         # the choice the mod shows: most limit left first, and never fewer than two options
         r = sb.run("slash", "account-switch", CCA_ASK="1", **env)
         ask = json.loads(r.stdout)["ask"]
         self.assertEqual([o["value"] for o in ask["options"]], ["globex", "default"])
         self.assertIn("5h 80% · week 30% left", ask["options"][0]["label"])
+        self.assertEqual(ask["typed"], "")
+        ask = json.loads(sb.run("slash", "account-switch", "globx", CCA_ASK="1", **env).stdout)["ask"]
+        self.assertEqual((ask["typed"], ask["near"]), ("globx", "globex"))
         self.assertEqual(ask["then"], ["slash", "account-switch", "--raw"])
         # one that needs a sign-in first comes last, whatever it has left; where you renew one, it's on top
         p = sb.acct("globex") / "claude" / ".credentials.json"
@@ -2765,7 +2848,7 @@ class CarryOnTests(unittest.TestCase):
                "CLAUDE_PID": "1", "CLAUDE_CONFIG_DIR": str(sb.acct("acme") / "claude")}
         r = sb.run("slash", "account-map", cwd=self.work, **env)   # this session's account
         self.assertIn("now uses **acme**", r.stdout)
-        self.assertTrue(r.stdout.startswith("✅ "), r.stdout)  # drawn as Markdown in Claude
+        self.assertTrue(r.stdout.startswith("✓ "), r.stdout)  # drawn as Markdown in Claude
         self.assertEqual(sb.run("which", cwd=self.work).stdout.strip(), "acme")
         sb.run("slash", "account-map", "--raw", "--off", cwd=self.work, **env)
         self.assertEqual(sb.run("which", cwd=self.work).stdout.strip(), "default")
@@ -2783,7 +2866,7 @@ class CarryOnTests(unittest.TestCase):
         self.assertEqual(ask["options"][0]["value"], "globex")
         # through the command files, or a terminal: the error says what you meant
         r = sb.run("slash", "account-map", "--raw", "acm", cwd=self.work, **env)
-        self.assertIn("❌ No account called **acm**. Did you mean **acme**?", r.stdout)
+        self.assertIn("✗ No account called **acm**. Did you mean **acme**?", r.stdout)
         r = sb.run("login", "globexx")
         self.assertIn("Did you mean 'globex'?", r.stderr)
         r = sb.run("lss")
@@ -2827,13 +2910,20 @@ class CarryOnTests(unittest.TestCase):
         # the ones that need a sign-in last, never first: a name picked in passing should be one that works
         self.assertEqual([(n["name"], n["needs"]) for n in d["names"]],
                          [("acme", False), ("globex", False), ("default", True)])
-        self.assertIn("signed in", d["names"][0]["description"])
+        self.assertEqual(d["names"][0]["description"], "limits not seen yet")
         for n, used in ("acme", 80), ("globex", 10):   # and the most left first, as in the list
             kept = sb.acct(n) / "cache" / "cca" / "limits.json"
             kept.parent.mkdir(parents=True, exist_ok=True)
             kept.write_text(json.dumps({"five_hour": {"used_percentage": used, "resets_at": time.time() + 3600}}))
         d = json.loads(sb.run("slash", "complete", **env).stdout)
         self.assertEqual([n["name"] for n in d["names"]], ["globex", "acme", "default"])
+        self.assertIn("━", d["names"][0]["description"])
+        self.assertIn(" 90%", d["names"][0]["description"])
+        # and the same for the panel, where this conversation's account is the first
+        self.assertEqual([(r["name"], r["here"], "needs" in r) for r in d["rows"]],
+                         [("acme", True, False), ("globex", False, False), ("default", False, True)])
+        self.assertEqual((d["rows"][1]["five_hour"]["left"], d["rows"][1]["left"], d["rows"][2]["needs"]), (90, 90, "sign-in ended"))
+        self.assertIn("ops@acme.test", d["rows"][0]["facts"])
         p.write_text(mine)
         d = json.loads(sb.run("slash", "complete", **env).stdout)
         self.assertEqual([n["needs"] for n in d["names"]], [False] * 3)
@@ -2941,6 +3031,126 @@ class CarryOnTests(unittest.TestCase):
         self.sb.run("run", "acme", CCA_OFFLINE="0")   # and not again
         time.sleep(0.5)
         self.assertEqual(len(self.sb.records("validate")), asked + 1)
+
+
+class ChromeSetupTests(unittest.TestCase):
+    """`cca chrome`, against a stand-in for Microsoft's server (test_portable has the tests of what it sets up)."""
+
+    KEY = "Kk-_" * 10 + "abc"
+
+    def setUp(self):
+        self.sb = Sandbox()
+        self.addCleanup(self.sb.cleanup)
+        pkg = self.sb.root / "pw" / "node_modules"
+        for name, text in (("@playwright/cli/playwright-cli.js", "#!/bin/sh\n"),
+                           ("playwright/cli.js", (ROOT / "tests" / "fake_browser_server.py").read_text())):
+            (pkg / name).parent.mkdir(parents=True)
+            (pkg / name).write_text(text)
+            (pkg / name).chmod(0o755)
+        (self.sb.bin / "playwright-cli").symlink_to(pkg / "@playwright/cli/playwright-cli.js")
+        (self.sb.bin / "node").write_text(f'#!/bin/sh\nexec "{PY}" "$@"\n')
+        (self.sb.bin / "node").chmod(0o755)
+        self.box = self.sb.root / "chrome.tabs"
+        self.box.write_text(json.dumps({"key": self.KEY, "tabs": []}))
+        self.chrome = self.sb.home / ("Library/Application Support/Google/Chrome" if sys.platform == "darwin" else ".config/google-chrome")
+        self.saved, self.mod = self.sb.cca_home / "chrome.json", self.sb.cca_home / "mod"
+        self.profile("Profile 1", "acme.test")
+
+    def profile(self, folder, name):
+        (self.chrome / folder / "Extensions" / "mmlmfjhmonkocbjadbfplnigmagldckm").mkdir(parents=True)
+        info = cca.try_json(self.chrome / "Local State", {"profile": {"info_cache": {"Default": {"name": "Jane"}}}})
+        info["profile"]["info_cache"][folder] = {"name": name}
+        (self.chrome / "Local State").write_text(json.dumps(info))
+
+    def cca(self, *args):
+        return self.sb.run("chrome", *args, FAKE_CHROME=str(self.box))
+
+    def set_up(self, *typed, args=()):
+        code, out = run_pty([PY, str(CCA), "chrome", *args], self.sb.env(FAKE_CHROME=str(self.box)), self.sb.home,
+                            [("skip this profile): ", t + "\n") for t in typed])
+        self.assertNotIn(self.KEY, out)
+        return code, out.replace("\r", "")
+
+    def test_set_up_once_and_every_session_has_it(self):
+        self.sb.add("acme")
+        self.sb.run("run", "acme")
+        self.assertIsNone(self.sb.records("session")[-1]["env"].get("CCA_OWN_CHROME"))
+        code, out = self.set_up("hello", "x" * 43, "PLAYWRIGHT_MCP_EXTENSION_TOKEN=" + self.KEY)
+        self.assertEqual(code, 0, out)
+        self.assertIn("acme.test · Profile 1", out)
+        self.assertIn("That isn't the key", out)
+        self.assertIn("It didn't connect with that key", out)
+        self.assertIn("✓ Claude works in acme.test now", out)
+        self.assertTrue(any("--profile-directory=Profile 1 chrome-extension://" in l and "manage.html" in l
+                            for l in self.sb.stub_lines()))
+        self.assertEqual(stat.S_IMODE(self.saved.stat().st_mode), 0o600)
+        saved = json.loads(self.saved.read_text())
+        self.assertEqual(saved["profiles"]["acme.test"]["key"], self.KEY)
+        self.assertEqual(saved["profiles"]["acme.test"]["address"], "extension://chrome/Profile 1")
+        self.assertFalse((self.sb.cca_home / "chrome-try.json").exists())
+        server = json.loads((self.mod / ".mcp.json").read_text())["mcpServers"]["chrome"]
+        self.assertEqual(server["args"], ["-I", str(self.mod / "chrome.py"), str(self.saved)])
+        for f in self.mod.rglob("*"):   # the key is in no file but that one
+            self.assertFalse(f.is_file() and self.KEY in f.read_text(), f)
+        self.assertTrue(os.access(self.mod / "chrome-start", os.X_OK))
+        self.sb.run("run", "acme")
+        self.assertEqual(self.sb.records("session")[-1]["env"].get("CCA_OWN_CHROME"), "1")
+        self.assertIn("✓ Claude works in your own Chrome: acme.test", self.sb.run("doctor").stderr)
+        self.assertIn("✓ acme.test: connected in", self.cca("--check").stderr)
+        self.assertIn("on every account: acme.test", self.cca().stderr)
+
+    def test_one_more_profile_a_new_key_and_off_again(self):
+        self.set_up(self.KEY)
+        self.profile("Profile 3", "acme.test")      # the same name: the folder tells them apart
+        code, out = self.set_up(self.KEY)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("Profile 1\n", out)          # (that one is set up)
+        names = list(json.loads(self.saved.read_text())["profiles"])
+        self.assertEqual(names, ["acme.test", "acme.test (Profile 3)"])
+        code, out = self.set_up("", args=["acme.test"])
+        self.assertEqual((code, list(json.loads(self.saved.read_text())["profiles"])), (1, names), out)
+        self.assertIn("no longer works in acme.test (Profile 3)", self.cca("--off", "acme.test (Profile 3)").stderr)
+        self.assertEqual(list(json.loads(self.saved.read_text())["profiles"]), ["acme.test"])
+        shutil.rmtree(self.chrome / "Profile 1")
+        self.assertRegex(self.sb.run("doctor").stderr, "Playwright Extension is gone from acme.test.*cca chrome --off acme.test")
+        self.assertIn("no longer works in your own Chrome", self.cca("--off").stderr)
+        self.assertEqual([p.name for p in (self.saved, *(self.mod / n for n in (".mcp.json", *cca.CHROME_FILES))) if p.exists()], [])
+
+    def test_what_is_missing_is_said(self):
+        self.assertIn("in a terminal", self.cca().stderr)
+        self.assertIn("isn't set up", self.cca("--check").stderr)
+        self.assertRegex(self.cca("nobody").stderr, "no Chrome profile 'nobody'.*It's in: acme.test")
+        shutil.rmtree(self.chrome)
+        r = self.cca()
+        self.assertIn("chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm", r.stderr)
+        (self.sb.bin / "playwright-cli").unlink()
+        self.assertIn("npm install -g @playwright/cli", self.cca().stderr)
+
+    def test_a_session_on_a_token_hears_which_tools_to_use(self):
+        acct = SimpleNamespace(name="acme")
+        with unittest.mock.patch.dict(os.environ, {"CCA_OWN_CHROME": "1"}):
+            said = cca.on_token_for_claude(acct)
+        self.assertIn("mcp__plugin_cca_chrome__", said)
+        self.assertNotIn("playwright-cli", said)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "only Linux says whose helper it is")
+    def test_a_browser_helper_goes_when_its_session_has_ended(self):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        script = self.sb.root / "cliDaemon.js"
+        script.write_text("import time; time.sleep(60)\n")
+        helpers = {}
+        for whose, name in (("ended", f"claude-{gone.pid}"), ("open", f"claude-{os.getpid()}"), ("named", "mine"), ("none", None)):
+            env = {**self.sb.env(), **({"PLAYWRIGHT_CLI_SESSION": name} if name else {})}
+            helpers[whose] = subprocess.Popen([PY, str(script)], env=env)
+            self.addCleanup(helpers[whose].wait)
+            self.addCleanup(helpers[whose].kill)
+        time.sleep(.3)
+        real, only = Path.iterdir, {str(p.pid) for p in helpers.values()}   # this computer's own helpers stay out of it
+        with unittest.mock.patch.object(Path, "iterdir", lambda p: (x for x in real(p) if str(p) != "/proc" or x.name in only)):
+            cca.end_left_browsers()
+        self.assertEqual(helpers["ended"].wait(5), -signal.SIGTERM)
+        self.assertEqual([w for w, p in helpers.items() if p.poll() is None], ["open", "named", "none"])
 
 
 class SeatTests(unittest.TestCase):
@@ -3097,7 +3307,7 @@ class SeatTests(unittest.TestCase):
         self.switch("cca switch globex --yes && cca ls")
         ran = self.ran()
         self.assertEqual(len(self.sb.records("session")), 1, ran)   # nothing closed or reopened
-        self.assertIn("This session runs on 'globex' now", ran)
+        self.assertIn("On 'globex' now", ran)
         self.assertIn("With your next message Claude Code asks about the other account, twice.", ran)
         self.assertIn('choose "Copy to … and continue", then "Continue". To stop it asking: `cca question --off`', ran)
         self.assertIn(f"now: {self.globex}", ran)
@@ -3115,7 +3325,7 @@ class SeatTests(unittest.TestCase):
         (s,) = self.sb.records("session")
         self.assertEqual(s["env"]["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"], "1")
         self.assertIn(f"now: {self.globex}", self.ran())
-        self.assertIn("This session runs on 'globex' now", self.ran())
+        self.assertIn("On 'globex' now", self.ran())
         self.assertNotIn("asks", self.ran())
 
     def test_with_the_question_off_claude_needs_your_yes_for_another_organisation(self):
@@ -3129,7 +3339,7 @@ class SeatTests(unittest.TestCase):
         self.switch("cca switch globex; echo; cca slash account-switch globex")
         self.assertIn("'globex' belongs to another organisation (Globex), and everything in this conversation would go "
                       "there. Ask the person first, then: cca switch globex --yes", self.ran())
-        self.assertEqual(self.ran().count("This session runs on"), 1)   # the second one did it
+        self.assertEqual(self.ran().count("✓ On "), 1)   # the second one did it
         self.assertIn(f"now: {self.globex}", self.ran())
         self.once.unlink()
         self.switch("cca switch globex --yes")
@@ -3165,7 +3375,7 @@ class SeatTests(unittest.TestCase):
     def test_a_switch_while_claude_works_never_closes_the_session(self):
         self.sb.run("question", "--off")
         self.switch("CCA_BUSY=1 cca slash account-switch globex")
-        self.assertIn("This session runs on **globex** now (limits not seen yet). Claude goes on working there.",
+        self.assertIn("On **globex** now: limits not seen yet. Claude goes on working there.",
                       self.ran())
         # one that needs a sign-in first would close it: not now
         self.once.unlink()
@@ -3200,7 +3410,7 @@ class SeatTests(unittest.TestCase):
         self.switch("cca slash account-switch globex")
         self.assertEqual(len(self.sb.records("session")), 1)
         self.assertIn(f"now: {self.globex}", self.ran())
-        self.assertIn("This session runs on **globex** now", self.ran())   # the mod shows it as markdown
+        self.assertIn("✓ On **globex** now", self.ran())   # the mod shows it as markdown
 
     def test_the_seat_turns_only_between_renewals(self):
         # a session renewing acme's sign-in holds Claude Code's lock: the switch waits for it to finish
@@ -3269,7 +3479,7 @@ class SeatTests(unittest.TestCase):
         self.once.unlink()
         self.with_a_token()
         self.zsh("claude @initech", FAKE_RUN="cca switch globex --yes", CCA_SEATS="1", FAKE_AFTER_RUN="0")
-        self.assertIn("This session runs on 'globex' now", self.ran())
+        self.assertIn("On 'globex' now", self.ran())
         self.assertIn(stays_off, self.ran())
         self.assertIn("/exit, then claude @globex -c", self.ran())
         self.assertEqual(self.sb.records("session")[-1]["env"]["CCA_ON_TOKEN"], "1")
